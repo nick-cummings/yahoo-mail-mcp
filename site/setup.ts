@@ -11,21 +11,77 @@ button{font:inherit;font-weight:600;color:white;background:#4f257b;padding:.7rem
 form button{margin-top:1.1rem}button.secondary{background:white;color:#49276a;border:1px solid #ac98bd}a{color:#542483}
 :focus-visible{outline:3px solid #976abb;outline-offset:2px}blockquote{margin:1rem 0;padding-left:1rem;border-left:3px solid #a57cb9;line-height:1.6}
 small{font-size:.9rem;color:#5f5068}details{margin:1rem 0}summary{cursor:pointer}.error{color:#992839}.ok{color:#225634}`;
-const form = `<form method="post" action="/connect">
-<label for="email">Yahoo email address</label><input id="email" name="email" type="email" maxlength="254" autocomplete="username" required>
-<label for="password">Yahoo app password</label><input id="password" name="password" type="password" maxlength="128" autocomplete="off" spellcheck="false" required>
+const credentialForm = (prefix: string) => `<form method="post" action="/api/mailbox/connect">
+<label for="${prefix}-email">Yahoo email address</label><input id="${prefix}-email" name="email" type="email" maxlength="254" autocomplete="username" required>
+<label for="${prefix}-password">Yahoo app password</label><input id="${prefix}-password" name="password" type="password" maxlength="128" autocomplete="off" spellcheck="false" required>
 <p><small>Generate one in <a href="https://login.yahoo.com/account/security" target="_blank" rel="noopener noreferrer">Yahoo Account Security</a> under <strong>External connections → Create app password</strong>.</small></p>
 <button type="submit">Verify and connect</button></form>`;
 
+const submitScript = `
+const notice = document.getElementById("status");
+const connectPanel = document.getElementById("setup");
+const connectedPanel = document.getElementById("connected");
+const fallback = document.getElementById("open-direct");
+const manage = document.getElementById("manage");
+let working = false;
+document.addEventListener("submit", async (event) => {
+  const form = event.target;
+  if (!(form instanceof HTMLFormElement)) return;
+  event.preventDefault();
+  if (working) return;
+  const path = form.getAttribute("action");
+  if (path !== "/api/mailbox/connect" && path !== "/api/mailbox/disconnect") return;
+  working = true;
+  const button = form.querySelector("button");
+  button.disabled = true;
+  notice.className = "";
+  notice.textContent = path === "/api/mailbox/connect" ? "Checking your Yahoo connection…" : "Disconnecting…";
+  fallback.hidden = true;
+  try {
+    const response = await fetch(path, {
+      method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "manual",
+      headers: { Accept: "application/json" }, body: new URLSearchParams(new FormData(form)),
+    });
+    if (!response.headers.get("content-type")?.includes("application/json")) {
+      throw new Error("session");
+    }
+    const result = await response.json();
+    if (!response.ok) {
+      notice.textContent = result.message || "Setup could not finish. Please try again.";
+      notice.className = "error";
+      fallback.hidden = response.status !== 401 && response.status !== 403;
+      return;
+    }
+    form.reset();
+    notice.textContent = result.message;
+    notice.className = "ok";
+    connectedPanel.hidden = !result.connected;
+    connectPanel.hidden = result.connected;
+    manage.hidden = !result.connected;
+  } catch {
+    notice.textContent = "This view could not confirm your session. Open setup in a new tab and sign in with the ChatGPT account that owns this plugin.";
+    notice.className = "error";
+    fallback.hidden = false;
+  } finally {
+    button.disabled = false;
+    working = false;
+  }
+});`;
+
 export function setupPage(connected:boolean, message = "", status=200) {
-  // All status text comes from fixed server strings and never echoes submitted fields.
   const escaped = message.replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;");
-  const notice = escaped ? `<p role="status" class="${status >= 400 ? "error" : "ok"}">${escaped}</p>` : "";
-  const content = connected
-    ? `<section><h2>Mailbox connected</h2><p>Open ChatGPT and select <strong>Yahoo Mail Cleanup</strong>. Try this prompt.</p><blockquote>Group my latest 100 Yahoo emails by sender. Show two example subjects per sender and ask which groups to move.</blockquote><a href="https://chatgpt.com/">Open ChatGPT</a></section>
-       <details><summary>Manage connection</summary><section><h2>Replace mailbox credentials</h2>${form}<form method="post" action="/disconnect"><button class="secondary">Disconnect this mailbox</button></form></section></details>`
-    : `<section><h2>Connect your Yahoo mailbox</h2><p>Use an app password so you can revoke access from Yahoo at any time. Your credentials are encrypted and tied to your signed-in ChatGPT account.</p>${form}</section>`;
-  return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Yahoo Mail Cleanup</title><style>${style}</style><main><h1>Yahoo Mail Cleanup</h1><p>Review frequent senders and move selected emails to a review folder or Spam.</p>${notice}${content}<a href="https://github.com/nick-cummings/yahoo-mail-mcp">Source and maintenance guide</a></main></html>`, {
-    status, headers:{"content-type":"text/html; charset=utf-8","cache-control":"no-store","referrer-policy":"no-referrer","x-content-type-options":"nosniff","content-security-policy":"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'self' https://chatgpt.com"},
+  const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(18))));
+  const visibleWhen = (visible:boolean) => visible ? "" : " hidden";
+  // Initial HTML also supports same-origin form submission when JavaScript is unavailable.
+  const markup = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Yahoo Mail Cleanup</title><style>${style}</style><main>
+    <h1>Yahoo Mail Cleanup</h1><p>Review frequent senders and move selected emails to a review folder or Spam.</p>
+    <p id="status" role="status" aria-live="polite" class="${status >= 400 ? "error" : "ok"}">${escaped}</p>
+    <p id="open-direct"${visibleWhen(status === 401 || status === 403)}><a href="${SITE_URL}/" target="_blank" rel="noopener noreferrer">Open setup in a new tab</a></p>
+    <section id="connected"${visibleWhen(connected)}><h2>Mailbox connected</h2><p>Open ChatGPT and select <strong>Yahoo Mail Cleanup</strong>. Try this prompt.</p><blockquote>Group my latest 100 Yahoo emails by sender. Show two example subjects per sender and ask which groups to move.</blockquote><a href="https://chatgpt.com/">Open ChatGPT</a></section>
+    <section id="setup"${visibleWhen(!connected)}><h2>Connect your Yahoo mailbox</h2><p>Your credentials are encrypted and tied to your signed-in ChatGPT account.</p>${credentialForm("setup")}</section>
+    <details id="manage"${visibleWhen(connected)}><summary>Manage connection</summary><h2>Replace mailbox credentials</h2>${credentialForm("replace")}<form method="post" action="/api/mailbox/disconnect"><button class="secondary">Disconnect this mailbox</button></form></details>
+    <p><a href="https://github.com/nick-cummings/yahoo-mail-mcp">Source and maintenance guide</a></p></main><script nonce="${nonce}">${submitScript}</script></html>`;
+  return new Response(markup, {
+    status, headers:{"content-type":"text/html; charset=utf-8","cache-control":"no-store","referrer-policy":"same-origin","x-content-type-options":"nosniff","content-security-policy":`default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'self' https://chatgpt.com`},
   });
 }

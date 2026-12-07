@@ -80,19 +80,25 @@ export async function serve(request: Request, env: Environment, fetcher: typeof 
       return json({relayReady:false,stage},503);
     }
   }
-  if (["/", "/connect", "/disconnect"].includes(url.pathname)) {
-    if (!userId) return new Response("Sign in to the private ChatGPT Site to connect your mailbox.",{status:401,headers:noStore});
-    if (!env.DB || !env.MAILBOX_ENCRYPTION_KEY) return new Response("Mailbox storage is being configured.",{status:503,headers:noStore});
+  const isConnect = url.pathname === "/api/mailbox/connect" || url.pathname === "/connect";
+  const isDisconnect = url.pathname === "/api/mailbox/disconnect" || url.pathname === "/disconnect";
+  if (url.pathname === "/" || isConnect || isDisconnect) {
+    const wantsJson = request.headers.get("accept")?.includes("application/json") === true;
+    function setupResult(connected:boolean, message:string, status = 200) {
+      return wantsJson ? json({connected,message},status) : setupPage(connected,message,status);
+    }
+    if (!userId) return setupResult(false,"Sign in to the private ChatGPT Site to connect your mailbox.",401);
+    if (!env.DB || !env.MAILBOX_ENCRYPTION_KEY) return setupResult(false,"Mailbox storage is being configured.",503);
     try {
       if (url.pathname === "/" && request.method === "GET") return setupPage(await hasCredentials(env.DB,userId));
       if (request.method !== "POST") return new Response(null,{status:405,headers:{allow:"POST"}});
       const origin = request.headers.get("origin");
-      if (origin !== url.origin && origin !== SITE_URL) return new Response(null,{status:403});
-      if (url.pathname === "/disconnect") {
+      if (origin !== url.origin && origin !== SITE_URL) return setupResult(false,"The browser could not verify the setup page. Open the private setup link directly and retry.",403);
+      if (isDisconnect) {
         await clearCredentials(env.DB,userId);
-        return new Response(null,{status:303,headers:{...noStore,location:"/"}});
+        return setupResult(false,"Mailbox disconnected.");
       }
-      if (url.pathname !== "/connect") return new Response(null,{status:404});
+      if (!isConnect) return new Response(null,{status:404});
       if (request.headers.get("content-type")?.split(";")[0] !== "application/x-www-form-urlencoded") {
         return new Response(null,{status:415});
       }
@@ -101,15 +107,15 @@ export async function serve(request: Request, env: Environment, fetcher: typeof 
       try {
         const fields = new URLSearchParams(await readText(request, 2048));
         mailbox = normalizeCredentials(fields.get("email"),fields.get("password"));
-      } catch { return setupPage(existing,"Enter your full Yahoo email address and a Yahoo-generated app password.",400); }
+      } catch { return setupResult(existing,"Enter your full Yahoo email address and a Yahoo-generated app password.",400); }
       const response = await signedRelay(JSON.stringify({rpc:{jsonrpc:"2.0",id:1,method:"yahoo/check-connection",params:{}},mailbox}),env,fetcher);
-      if (!response.ok) return setupPage(existing,"The relay is unavailable. Please try again.",503);
+      if (!response.ok) return setupResult(existing,"The relay is unavailable. Please try again.",503);
       const checked = await response.json() as {result?:{connected?:boolean}};
-      if (checked.result?.connected !== true) return setupPage(existing,"Yahoo could not verify the connection. Check the address and app password and try again.",422);
+      if (checked.result?.connected !== true) return setupResult(existing,"Yahoo could not verify the connection. Check the address and app password and try again.",422);
       await saveCredentials(env.DB,env.MAILBOX_ENCRYPTION_KEY,userId,mailbox.YAHOO_EMAIL,mailbox.YAHOO_APP_PASSWORD);
-      return new Response(null,{status:303,headers:{...noStore,location:"/"}});
+      return setupResult(true,"Your Yahoo mailbox is connected.");
     } catch {
-      return new Response("Mailbox setup is temporarily unavailable. Please try again.",{status:503,headers:noStore});
+      return setupResult(false,"Mailbox setup is temporarily unavailable. Please try again.",503);
     }
   }
   if (url.pathname !== "/mcp") return new Response(null, {status:404});

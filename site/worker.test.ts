@@ -50,7 +50,7 @@ test("first-use directs the signed-in account to private setup",async()=>{
 test("setup verifies credentials, persists per account, permits a signed search and disconnects",async()=>{
   const env=fixture();
   assert.equal((await serve(connect("/connect","https://different.example"),env,send)).status,403);
-  assert.equal((await serve(connect("/connect"),env,send)).status,303);
+  assert.equal((await serve(connect("/connect"),env,send)).status,200);
   const res=await serve(call("tools/call","owner"),env,send);
   const data=await res.json() as {result:{content:{text:string}[]}};
   assert.deepEqual(JSON.parse(data.result.content[0].text),{name:"search_mail",args:{limit:1}});
@@ -59,7 +59,7 @@ test("setup verifies credentials, persists per account, permits a signed search 
   const status=await serve(call("tools/call","owner","connection_status"),env,send);
   const result=await status.json() as {result:{content:{text:string}[]}};
   assert.equal(JSON.parse(result.result.content[0].text).relayReady,true);
-  assert.equal((await serve(connect("/disconnect"),env,send)).status,303);
+  assert.equal((await serve(connect("/disconnect"),env,send)).status,200);
   assert.match(await (await serve(call("tools/call","owner"),env,send)).text(),/private setup page/);
 });
 test("an invalid Yahoo login never creates a mailbox connection",async()=>{
