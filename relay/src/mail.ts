@@ -2,6 +2,8 @@ import type { ImapFlow } from "imapflow";
 import { MailError, type MailClient } from "./common.ts";
 import { prepareMessage } from "./messages.ts";
 import { prepareOrganize } from "./organize.ts";
+import { preparePdf } from "./pdf.ts";
+import { pdfTools } from "../../shared/pdf-tools.ts";
 import { prepareQuery } from "./query.ts";
 import { messageTools } from "../../shared/message-tools.ts";
 import { organizeTools } from "../../shared/organize-tools.ts";
@@ -15,6 +17,7 @@ interface MailEnvironment {
 }
 
 function prepare(name: string, args: Record<string, unknown>) {
+  if (pdfTools.some(tool => tool.name === name)) return preparePdf(name, args);
   if (queryTools.some(tool => tool.name === name)) return prepareQuery(name, args);
   if (messageTools.some(tool => tool.name === name)) return prepareMessage(name, args);
   if (organizeTools.some(tool => tool.name === name)) return prepareOrganize(name, args);

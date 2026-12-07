@@ -186,6 +186,16 @@ export async function handleRequest(
       }
       try {
         const value = await execute(name, args, credentials);
+        if (name === "read_pdf_attachment" && object(value) && value.pageImage !== undefined) {
+          const { pageImage, ...page } = value;
+          if (!object(pageImage) || pageImage.mimeType !== "image/jpeg" || typeof pageImage.data !== "string") {
+            throw new MailError("The PDF reader returned an invalid page image.");
+          }
+          return result({ content: [
+            { type: "text", text: JSON.stringify(page) },
+            { type: "image", mimeType: "image/jpeg", data: pageImage.data },
+          ] });
+        }
         return result({ content: [{ type: "text", text: JSON.stringify(value) }] });
       } catch (error) {
         const text = error instanceof MailError ? error.message : "Mailbox operation failed.";

@@ -312,6 +312,6 @@ test("reports attachment metadata truncation and a body that disappears during t
   assert.equal(row.bodyStatus, "unavailable");
   assert.equal(row.attachments.length, 20);
   assert.equal(row.attachmentsTruncated, true);
-  assert.deepEqual(row.attachments[0], { name: "0.pdf", type: "application/pdf", sizeBytes: 15 });
+  assert.deepEqual(row.attachments[0], { name: "0.pdf", type: "application/pdf", sizeBytes: 15, part: "2" });
   assert.deepEqual(result.missingUids, []);
 });

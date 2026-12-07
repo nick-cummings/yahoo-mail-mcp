@@ -19,7 +19,7 @@ function reserved(folder: Folder) {
     [...folder.flags].some(flag => specialFlags.has(flag.toLowerCase()));
 }
 
-function selectable(folder: Folder) {
+export function selectable(folder: Folder) {
   return folder.listed !== false && !hasFlag(folder.flags, "\\Noselect") && !hasFlag(folder.flags, "\\NonExistent");
 }
 

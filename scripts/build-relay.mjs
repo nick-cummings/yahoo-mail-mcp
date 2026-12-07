@@ -4,8 +4,11 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
 import { build } from "esbuild";
+import { once } from "node:events";
+import { Worker } from "node:worker_threads";
+import { pdf } from "../relay/test/fixtures/pdf.ts";
 
-const output = "dist/relay";
+const output = "build/relay";
 await rm(output, { recursive: true, force: true });
 await build({
   entryPoints: ["relay/api/mcp.ts"],
@@ -31,10 +34,27 @@ for (const [path, pkg] of Object.entries(lock.packages)) {
   });
 }
 
-const runtime = createRequire(new URL("../dist/relay/mcp.mjs", import.meta.url));
-for (const name of ["imapflow", "html-to-text", "nodemailer/lib/mail-composer/index.js"]) {
-  assert.ok(runtime.resolve(name).includes("/dist/relay/node_modules/"), "Missing packaged dependency: " + name);
+await cp("relay/src/pdf-worker.mjs", join(output, "pdf-worker.mjs"));
+
+const runtime = createRequire(new URL("../build/relay/mcp.mjs", import.meta.url));
+for (const name of ["imapflow", "html-to-text", "pdfjs-dist/package.json", "@napi-rs/canvas", "nodemailer/lib/mail-composer/index.js"]) {
+  assert.ok(runtime.resolve(name).includes("/build/relay/node_modules/"), "Missing packaged dependency: " + name);
 }
 const { default: relay } = await import("../api/mcp.mjs");
 const response = await relay.fetch(new Request("https://relay.example/api/mcp", { method: "POST" }));
 assert.equal(response.status, 401, "The built relay must reject unsigned requests");
+
+// A missing worker or PDF.js runtime asset only shows up on actual extraction.
+const sample = pdf(["BT /F1 12 Tf 40 750 Td (Packaged PDF reader) Tj ET"]);
+const worker = new Worker(new URL("../build/relay/pdf-worker.mjs", import.meta.url), {
+  workerData: { bytes: sample, page: 1, renderPage: true, offset: 0, maxCharacters: 200, maxPages: 250, maxPageCharacters: 200000 },
+  env: {}, execArgv: [],
+});
+try {
+  const [reply] = await once(worker, "message", { signal: AbortSignal.timeout(15000) });
+  assert.equal(reply.result?.text.trim(), "Packaged PDF reader", "Deployment must extract text from a PDF");
+  assert.equal(reply.result?.pageImage?.mimeType, "image/jpeg", "Deployment must render PDF pages");
+  assert.deepEqual(Buffer.from(reply.result.pageImage.data, "base64").subarray(0, 3), Buffer.from([0xff, 0xd8, 0xff]));
+} finally {
+  await worker.terminate();
+}

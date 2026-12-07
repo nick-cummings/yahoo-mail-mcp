@@ -140,3 +140,16 @@ test("internal connection check uses only the signed envelope and returns no cre
   assert.equal(refused.status, 400);
   assert.equal((await refused.json()).error.code, -32602);
 });
+
+test("PDF imagery is delivered as an MCP image alongside page metadata", async () => {
+  const call = JSON.parse(rpc("tools/call", {name: "read_pdf_attachment", arguments: {
+    uid: 2, uidValidity: "1", part: "2", renderPage: true,
+  }}));
+  const request = signed(JSON.stringify({rpc: call, mailbox}));
+  const page = {page: 1, pageCount: 3, text: "", status: "no_text"};
+  const image = {mimeType: "image/jpeg", data: "testEncodedJpeg"};
+  const response = await handleRequest(request, publicPem, async () => ({...page, pageImage: image}));
+  const {content} = (await response.json()).result;
+  assert.deepEqual(JSON.parse(content[0].text), page);
+  assert.deepEqual(content[1], {type: "image", ...image});
+});

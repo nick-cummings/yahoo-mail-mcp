@@ -54,17 +54,17 @@ function fixture(rows = [...examples], overrides: Record<string, unknown> = {}) 
   const invoke = (name: string, args: Record<string, unknown>) => prepareQuery(name, args)(client);
   const sort = async (args: Record<string, unknown>) => {
     const result = await invoke("sort_mail", args);
-    assert("nextCursor" in result);
+    assert("sortBy" in result);
     return result;
   };
   return { rows, state, queries, opened, fetches, invoke, sort };
 }
 
 test("all query tools are discoverable with search filters and read-only annotations", () => {
-  assert.deepEqual(queryTools.map(tool => tool.name), ["search_mail", "summarize_senders", "sort_mail"]);
+  assert.deepEqual(queryTools.map(tool => tool.name), ["search_mail", "summarize_senders", "sort_mail", "search_mail_folders"]);
   for (const tool of queryTools) {
     assert.equal(tool.annotations.readOnlyHint, true);
-    for (const key of ["folder", "recipient", "body", "keyword", "bcc", "seen", "unread", "flagged"]) {
+    for (const key of [tool.name === "search_mail_folders" ? "folders" : "folder", "recipient", "body", "keyword", "bcc", "seen", "unread", "flagged"]) {
       assert(key in tool.inputSchema.properties, key);
     }
   }

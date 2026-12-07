@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { domainToASCII } from "node:url";
 import type { MessageAddressObject, MessageStructureObject } from "imapflow";
+import { attachmentInfo, isAttachment } from "./attachments.ts";
 import { compile } from "html-to-text";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import {
@@ -10,31 +11,6 @@ import {
 type Environment = { YAHOO_EMAIL: string; YAHOO_APP_PASSWORD: string };
 const SOURCE_BYTES = 128 * 1024;
 const MAX_PARTS = 8;
-
-function fileName(part: MessageStructureObject) {
-  return part.dispositionParameters?.filename || part.parameters?.name;
-}
-
-function isAttachment(part: MessageStructureObject) {
-  return part.disposition?.toLowerCase() === "attachment" || Boolean(fileName(part));
-}
-
-// Keep metadata for files and embedded messages; never traverse the contents of an attached message.
-function attachmentInfo(root: MessageStructureObject | undefined) {
-  const attachments = [];
-  const pending = root ? [root] : [];
-  while (pending.length) {
-    const part = pending.pop()!;
-    const type = part.type.toLowerCase();
-    if (isAttachment(part) || (!type.startsWith("multipart/") && !type.startsWith("text/"))) {
-      if (attachments.length === 20) return { attachments, attachmentsTruncated: true };
-      attachments.push({ name: safeText(fileName(part), 200), type: safeText(type, 100), sizeBytes: part.size ?? null });
-    } else if (part.childNodes) {
-      for (let i = part.childNodes.length - 1; i >= 0; i--) pending.push(part.childNodes[i]);
-    }
-  }
-  return { attachments, attachmentsTruncated: false };
-}
 
 type BodyFormat = "plain" | "html";
 type BodyPreference = BodyFormat | "auto";

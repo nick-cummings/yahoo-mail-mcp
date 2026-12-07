@@ -1,4 +1,5 @@
 import { Readable } from "node:stream";
+import { pdf } from "../relay/test/fixtures/pdf.ts";
 import { TOOLS } from "../shared/tools.ts";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
@@ -135,4 +136,76 @@ test("both published read schemas expose the same optional bodyFormat selector",
     assert.equal(schema.properties.bodyFormat.default, "auto");
     assert.ok(!schema.required.includes("bodyFormat"));
   }
+});
+
+test("search both folders, read the matching message, and extract its attached bill through signed MCP calls", async () => {
+  const env = fixture();
+  assert.equal((await serve(connect("/connect"), env, send)).status, 200);
+  const bytes = pdf(["BT /F1 12 Tf 40 750 Td (Minimum due: $47.50) Tj 0 -18 Td (Pay by: December 17) Tj ET"]);
+  const structure = { type: "multipart/mixed", childNodes: [
+    { part: "1", type: "text/plain" },
+    { part: "2", type: "application/pdf", disposition: "attachment", dispositionParameters: { filename: "bill.pdf" } },
+  ] };
+  // Both folders contain UID 17. Only the Bills copy has the matching subject and attachment.
+  let selected = "";
+  const downloads: string[] = [];
+  const client = {
+    async list() { return ["Bills", "INBOX"].map(path => ({ path, flags: new Set() })); },
+    async mailboxOpen(path: string, opts: object) {
+      assert.ok(path === "INBOX" || path === "Bills");
+      assert.deepEqual(opts, { readOnly: true });
+      selected = path;
+      return { uidValidity: path === "Bills" ? 83n : 7n, exists: 1, uidNext: 18 };
+    },
+    async search(criteria: object) {
+      assert.deepEqual(criteria, { uid: "17:17", subject: "Bill" });
+      return selected === "Bills" ? [17] : [];
+    },
+    async fetchOne(index: number, fields: {bodyStructure?: boolean}) {
+      if (!fields.bodyStructure) { assert.equal(index, 1); return { uid: 17 }; }
+      assert.equal(selected, "Bills");
+      assert.equal(index, 17);
+      return { uid: 17, bodyStructure: structure };
+    },
+    async fetchAll(uids: number[]) {
+      assert.deepEqual(uids, [17]);
+      assert.equal(selected, "Bills");
+      return [{ uid: 17, envelope: {subject: "Bill available"}, flags: new Set(), bodyStructure: structure }];
+    },
+    async download(uid: string, part: string) {
+      assert.equal(uid, "17");
+      assert.equal(selected, "Bills");
+      downloads.push(part);
+      assert.ok(part === "1" || part === "2");
+      return { content: Readable.from([part === "1" ? "See attached bill." : bytes]) };
+    },
+  } as unknown as MailClient;
+
+  const relay: typeof fetch = (input, init) => handleRequest(new Request(input, init), publicPem,
+    (name, args, credentials) => runWithMailClient(client, name, args, credentials));
+  async function invoke(name: string, args: Record<string, unknown>) {
+    const request = new Request("https://site.example/mcp", {
+      method: "POST", headers: {"oai-authenticated-user-id": "owner"},
+      body: JSON.stringify({jsonrpc:"2.0", id:5, method:"tools/call", params:{name, arguments:args}}),
+    });
+    const rpc = await (await serve(request, env, relay)).json();
+    assert.equal(rpc.result.isError, undefined, rpc.result.content[0].text);
+    return JSON.parse(rpc.result.content[0].text);
+  }
+  const search = await invoke("search_mail_folders", { folders: ["INBOX", "Bills"], subject: "Bill" });
+  assert.equal(search.complete, true);
+  assert.equal(search.messages.length, 1);
+  const { folder, uid, uidValidity } = search.messages[0];
+  assert.deepEqual({ folder, uid, uidValidity }, { folder: "Bills", uid: 17, uidValidity: "83" });
+  const read = await invoke("read_mail", { folder, uid, uidValidity });
+  assert.equal(read.messages[0].body, "See attached bill.");
+  const attachment = read.messages[0].attachments[0];
+  assert.equal(attachment.name, "bill.pdf");
+  assert.deepEqual(downloads, ["1"]);
+  const bill = await invoke("read_pdf_attachment", { folder: read.folder, uidValidity: read.uidValidity,
+    uid: read.messages[0].uid, part: attachment.part });
+  assert.equal(bill.status, "text");
+  assert.match(bill.text, /Minimum due:\s*\$47\.50/);
+  assert.match(bill.text, /Pay by:\s*December 17/);
+  assert.deepEqual(downloads, ["1", "2"]);
 });

@@ -2,12 +2,15 @@ import { createHash } from "node:crypto";
 import type { FetchMessageObject, SearchObject } from "imapflow";
 import { checkKeys, folderName, integer, MailError, MAX_UID, safeText, searchUids, toIso, type MailClient } from "./common.ts";
 
+import { selectable } from "./organize.ts";
+
 const WINDOW = 10_000;
+const WINDOWS_PER_PAGE = 4;
 const SORT_LIMIT = 1_000;
 const recipientFields = ["to", "cc", "bcc"] as const;
 const headerFields = { uid: true, envelope: true, internalDate: true, flags: true, size: true };
 const textFields = ["from", "to", "cc", "bcc", "subject", "body", "recipient", "keyword"] as const;
-const filterKeys = ["folder", ...textFields, "seen", "unread", "flagged", "since", "before", "limit"];
+const filterKeys = [...textFields, "seen", "unread", "flagged", "since", "before", "limit"];
 type Mailbox = Awaited<ReturnType<MailClient["mailboxOpen"]>>;
 type SortBy = "date" | "sender" | "subject" | "size";
 type Direction = "asc" | "desc";
@@ -81,8 +84,11 @@ function senderSummary(messages: ReturnType<typeof header>[]) {
   return [...senders.values()].sort((a, b) => b.count - a.count || a.from.localeCompare(b.from));
 }
 
-async function readPage(client: MailClient, request: PageRequest, summary: boolean) {
+async function readWindow(client: MailClient, request: PageRequest, expectedValidity?: string) {
   const mailbox = await client.mailboxOpen(request.folder, { readOnly: true });
+  if (expectedValidity !== undefined && String(mailbox.uidValidity) !== expectedValidity) {
+    throw new MailError("The folder UID validity changed. Restart the cross-folder search.");
+  }
   const high = Math.min(MAX_UID, mailbox.uidNext - 1, (request.beforeUid ?? MAX_UID + 1) - 1);
   // Sequence 1 is the oldest message Yahoo makes visible via IMAP.
   const oldest = mailbox.exists ? await client.fetchOne(1, { uid: true }) : false;
@@ -104,8 +110,92 @@ async function readPage(client: MailClient, request: PageRequest, summary: boole
     nextBeforeUid, messagesOnPage: messages.length, visibility: "Yahoo IMAP-visible " + request.folder,
     visibleFolderSize: mailbox.exists, ...(request.folder === "INBOX" && { visibleInboxSize: mailbox.exists }), oldestVisibleUid,
   };
-  if (summary) return { ...details, countScope: "this page", senders: senderSummary(messages) };
   return { ...details, messages };
+}
+
+async function readPage(client: MailClient, request: PageRequest, summary: boolean) {
+  const page = await readWindow(client, request);
+  if (!summary) return page;
+  const { messages, ...details } = page;
+  return { ...details, countScope: "this page", senders: senderSummary(messages) };
+}
+
+type FolderCursor = { query: string; scope: string; index: number; beforeUid: number | null; validity: string | null };
+
+function folderCursor(value: unknown, query: string): FolderCursor | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === "string" && value.length <= 512 && /^[A-Za-z0-9_-]+$/.test(value)) {
+    try {
+      const cursor = JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
+      const inFolder = Number.isInteger(cursor.beforeUid) && cursor.beforeUid > 0 && cursor.beforeUid <= MAX_UID &&
+        typeof cursor.validity === "string" && /^[1-9]\d{0,9}$/.test(cursor.validity) && Number(cursor.validity) <= MAX_UID;
+      if (cursor.query === query && typeof cursor.scope === "string" && /^[A-Za-z0-9_-]{43}$/.test(cursor.scope) &&
+          Number.isSafeInteger(cursor.index) && cursor.index >= 0 &&
+          (inFolder || (cursor.beforeUid === null && cursor.validity === null))) return cursor;
+    } catch { /* malformed cursor */ }
+  }
+  throw new MailError("Invalid cross-folder cursor for these folders or filters. Restart the search.");
+}
+
+async function allFolders(client: MailClient) {
+  const folders = (await client.list()).filter(selectable).map(entry =>
+    entry.path.toUpperCase() === "INBOX" ? "INBOX" : entry.path);
+  const paths = [...new Set(folders)].sort();
+  const inbox = paths.indexOf("INBOX");
+  if (inbox > 0) paths.unshift(...paths.splice(inbox, 1));
+  return paths;
+}
+
+function prepareFolderSearch(args: Record<string, unknown>) {
+  checkKeys(args, [...filterKeys, "folders", "cursor"]);
+  let folders: string[] | undefined;
+  if (args.folders !== undefined) {
+    if (!Array.isArray(args.folders) || !args.folders.length || args.folders.length > 50) {
+      throw new MailError("Provide 1 to 50 distinct folder paths or omit folders to search all selectable folders.");
+    }
+    folders = args.folders.map(path => folderName(path));
+    if (new Set(folders).size !== folders.length) throw new MailError("Folder paths must be unique.");
+  }
+  const filter = parseFilters(args);
+  const limit = args.limit === undefined ? 50 : integer(args.limit, "limit", 100);
+  const query = createHash("sha256").update(JSON.stringify({ folders, filter })).digest("base64url");
+  const cursor = folderCursor(args.cursor, query);
+
+  return async (client: MailClient) => {
+    const available = await allFolders(client);
+    if (folders) {
+      const names = new Set(available);
+      const missing = folders.find(path => !names.has(path));
+      if (missing !== undefined) throw new MailError("Folder " + JSON.stringify(missing) +
+        " is missing or cannot be selected. Check list_folders and restart the search.");
+    }
+    const paths = folders ?? available;
+    const scope = createHash("sha256").update(JSON.stringify(paths)).digest("base64url");
+    if (cursor && (cursor.scope !== scope || cursor.index >= paths.length)) {
+      throw new MailError("The folder list changed or this cursor is invalid. Restart the cross-folder search.");
+    }
+    let index = cursor?.index ?? 0;
+    let beforeUid = cursor?.beforeUid ?? null;
+    let validity = cursor?.validity ?? null;
+    const messages = [];
+    const searchedWindows = [];
+    // A single search may traverse several folders or several sparse ranges in a
+    // large folder. Always advance the cursor, even when no messages match a range.
+    while (index < paths.length && searchedWindows.length < WINDOWS_PER_PAGE && messages.length < limit) {
+      const folder = paths[index];
+      const page = await readWindow(client, { folder, filter, limit: limit - messages.length, beforeUid: beforeUid ?? undefined }, validity ?? undefined);
+      for (const row of page.messages) messages.push({ folder, uidValidity: page.uidValidity, ...row });
+      searchedWindows.push({ folder, uidValidity: page.uidValidity, scannedUidRange: page.scannedUidRange,
+        messagesReturned: page.messages.length, folderComplete: page.nextBeforeUid === null });
+      beforeUid = page.nextBeforeUid;
+      validity = beforeUid === null ? null : page.uidValidity;
+      if (beforeUid === null) index++;
+    }
+    const complete = index === paths.length;
+    const nextCursor = complete ? null :
+      Buffer.from(JSON.stringify({ query, scope, index, beforeUid, validity } satisfies FolderCursor)).toString("base64url");
+    return { folderCount: paths.length, foldersCompleted: index, complete, searchedWindows, nextCursor, messages };
+  };
 }
 
 type Cursor = { query: string; validity: string; high: number; after: number };
@@ -214,8 +304,9 @@ async function sortPage(client: MailClient, request: SortRequest) {
 }
 
 export function prepareQuery(name: string, args: Record<string, unknown>) {
+  if (name === "search_mail_folders") return prepareFolderSearch(args);
   if (name !== "sort_mail" && name !== "search_mail" && name !== "summarize_senders") throw new MailError("Unknown mail tool.");
-  checkKeys(args, [...filterKeys, ...(name === "sort_mail" ? ["sortBy", "direction", "cursor"] : ["beforeUid"])]);
+  checkKeys(args, ["folder", ...filterKeys, ...(name === "sort_mail" ? ["sortBy", "direction", "cursor"] : ["beforeUid"])]);
   const folder = folderName(args.folder, "INBOX");
   const filter = parseFilters(args);
   const maximum = name === "summarize_senders" ? 200 : 100;
