@@ -92,7 +92,7 @@ test("bulk read preserves requested order, strips HTML and skips remote assets, 
 function statementMailbox() {
   const plain = "Follow this link to view your message: https://example.invalid/statement.";
   const html = `<table role="presentation"><tr><td><h2>Your statement</h2>
-    <table><tr><th>Minimum payment due</th><td>$94</td></tr>
+    <table><tr><td>&nbsp;</td><td></td><td></td></tr><tr><th>Minimum payment due</th><td>$94</td></tr>
     <tr><th>Payment due date</th><td>December 9</td></tr></table>
     </td></tr></table>`;
   const structure: MessageStructureObject = { type: "multipart/mixed", childNodes: [
@@ -133,6 +133,7 @@ function checkStatementTable(body: string) {
   assert.ok(amountRow >= 0, "Minimum payment amount must remain paired with its label");
   assert.ok(dateRow > amountRow, "Due date must remain paired with its label on its own row");
   assert.doesNotMatch(body, /<table|example\.invalid/i);
+  assert.ok(lines.every(line => !/^\s*\|[\s|]*$/.test(line)), "Layout spacers should not become visible rows");
 }
 
 test("read_mail can recover the statement table after a complete link-only plain-text preview", async () => {

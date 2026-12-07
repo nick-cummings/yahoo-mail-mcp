@@ -39,7 +39,7 @@ function attachmentInfo(root: MessageStructureObject | undefined) {
 type BodyFormat = "plain" | "html";
 type BodyPreference = BodyFormat | "auto";
 
-const htmlToText = compile({
+const renderHtml = compile({
   wordwrap: false,
   selectors: [
     { selector: "img", format: "skip" },
@@ -53,6 +53,15 @@ const htmlToText = compile({
       ({ selector, format: "inlineSurround", options: { suffix: " " } })),
   ],
 });
+
+function htmlToText(html: string) {
+  // Marketing and billing templates use empty table rows as visual spacers.
+  // Keep empty columns within a data row, but omit lines made solely of separators.
+  return renderHtml(html)
+    .replace(/^[^\S\n]*\|(?:[^\S\n]|\|)*$/gm, "")
+    .replace(/\n(?:[^\S\n]*\n){2,}/g, "\n\n")
+    .trim();
+}
 
 // Track the offered formats while picking one branch of each multipart/alternative.
 // Inline fragments of multipart/mixed can be independent parts of the same message.
