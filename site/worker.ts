@@ -1,6 +1,16 @@
 import { TOOLS } from "../shared/tools.ts";
 
-type Environment = { RELAY_ORIGIN?: string; RELAY_SIGNING_KEY?: string };
+import { clearCredentials, hasCredentials, loadCredentials, normalizeCredentials, saveCredentials, type VaultDB } from "./vault.ts";
+import { setupPage, SITE_URL } from "./setup.ts";
+
+type Environment = { RELAY_ORIGIN?: string; RELAY_SIGNING_KEY?: string; MAILBOX_ENCRYPTION_KEY?: string; DB?: VaultDB };
+const statusTool = {
+  name: "connection_status", title: "Check Yahoo connection",
+  description: "Check this account's Yahoo mailbox setup and obtain its private setup link.",
+  annotations: { readOnlyHint:true, destructiveHint:false, idempotentHint:true, openWorldHint:false },
+  inputSchema: { type:"object", additionalProperties:false, properties:{} },
+};
+const setupHint = "Connect your Yahoo mailbox on the private setup page: " + SITE_URL + "/. Then retry in ChatGPT.";
 type Rpc = { jsonrpc?: string; id?: number | string; method?: string; params?: Record<string, unknown> };
 const noStore = { "cache-control": "no-store" };
 const info = { name: "yahoo-mail-cleanup", version: "1.0.0" };
@@ -26,7 +36,7 @@ export async function signedRelay(body: string, env: Environment, fetcher: typeo
   });
 }
 
-async function readRpc(request: Request): Promise<Rpc> {
+async function readText(request: Request, maxBytes: number): Promise<string> {
   const reader = request.body?.getReader();
   if (!reader) throw new Error("Missing request");
   const bytes = [];
@@ -36,22 +46,56 @@ async function readRpc(request: Request): Promise<Rpc> {
       const {done, value} = await reader.read();
       if (done) break;
       length += value.length;
-      if (length > 32768) { await reader.cancel(); throw new Error("Request too large"); }
+      if (length > maxBytes) { await reader.cancel(); throw new Error("Request too large"); }
       bytes.push(value);
     }
   } finally { reader.releaseLock(); }
   const buffer = new Uint8Array(length);
   let offset = 0;
   for (const chunk of bytes) { buffer.set(chunk, offset); offset += chunk.length; }
-  const input = JSON.parse(new TextDecoder().decode(buffer));
+  return new TextDecoder().decode(buffer);
+}
+
+async function readRpc(request: Request): Promise<Rpc> {
+  const input = JSON.parse(await readText(request,32768));
   if (!input || typeof input !== "object" || input.jsonrpc !== "2.0" || typeof input.method !== "string") throw new Error("Invalid request");
   return input;
 }
 
 export async function serve(request: Request, env: Environment, fetcher: typeof fetch = fetch) {
   const url = new URL(request.url);
-  if (url.pathname === "/" && request.method === "GET") {
-    return new Response(home, { headers: { ...noStore, "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'" } });
+  const userId = request.headers.get("oai-authenticated-user-id");
+  if (["/", "/connect", "/disconnect"].includes(url.pathname)) {
+    if (!userId) return new Response("Sign in to the private ChatGPT Site to connect your mailbox.",{status:401,headers:noStore});
+    if (!env.DB || !env.MAILBOX_ENCRYPTION_KEY) return new Response("Mailbox storage is being configured.",{status:503,headers:noStore});
+    try {
+      if (url.pathname === "/" && request.method === "GET") return setupPage(await hasCredentials(env.DB,userId));
+      if (request.method !== "POST") return new Response(null,{status:405,headers:{allow:"POST"}});
+      const origin = request.headers.get("origin");
+      if (origin !== url.origin && origin !== SITE_URL) return new Response(null,{status:403});
+      if (url.pathname === "/disconnect") {
+        await clearCredentials(env.DB,userId);
+        return new Response(null,{status:303,headers:{...noStore,location:"/"}});
+      }
+      if (url.pathname !== "/connect") return new Response(null,{status:404});
+      if (request.headers.get("content-type")?.split(";")[0] !== "application/x-www-form-urlencoded") {
+        return new Response(null,{status:415});
+      }
+      const existing = await hasCredentials(env.DB,userId);
+      let mailbox;
+      try {
+        const fields = new URLSearchParams(await readText(request, 2048));
+        mailbox = normalizeCredentials(fields.get("email"),fields.get("password"));
+      } catch { return setupPage(existing,"Enter your full Yahoo email address and a Yahoo-generated app password.",400); }
+      const response = await signedRelay(JSON.stringify({rpc:{jsonrpc:"2.0",id:1,method:"yahoo/check-connection",params:{}},mailbox}),env,fetcher);
+      if (!response.ok) return setupPage(existing,"The relay is unavailable. Please try again.",503);
+      const checked = await response.json() as {result?:{connected?:boolean}};
+      if (checked.result?.connected !== true) return setupPage(existing,"Yahoo could not verify the connection. Check the address and app password and try again.",422);
+      await saveCredentials(env.DB,env.MAILBOX_ENCRYPTION_KEY,userId,mailbox.YAHOO_EMAIL,mailbox.YAHOO_APP_PASSWORD);
+      return new Response(null,{status:303,headers:{...noStore,location:"/"}});
+    } catch {
+      return new Response("Mailbox setup is temporarily unavailable. Please try again.",{status:503,headers:noStore});
+    }
   }
   if (url.pathname !== "/mcp") return new Response(null, {status:404});
   if (request.method !== "POST") return new Response(null, {status:405,headers:{allow:"POST"}});
@@ -60,7 +104,9 @@ export async function serve(request: Request, env: Environment, fetcher: typeof 
   let rpc: Rpc;
   try { rpc = await readRpc(request); } catch { return json({jsonrpc:"2.0",id:null,error:{code:-32700,message:"Invalid request"}},400); }
   const {id, method, params} = rpc;
-  const reply = (result: unknown) => json({ jsonrpc:"2.0", id, result });
+  const modern = method === "server/discover" || request.headers.get("mcp-protocol-version") === versions[0];
+  const reply = (result: Record<string,unknown>) => json({jsonrpc:"2.0",id,result:modern
+    ? {...result,resultType:"complete",_meta:{"io.modelcontextprotocol/serverInfo":info}} : result});
   const error = (code:number, message:string) => json({jsonrpc:"2.0",id:id ?? null,error:{code,message}});
   if (id === undefined) return method?.startsWith("notifications/") ? new Response(null,{status:202}) : error(-32600,"Request id required");
   if (method === "server/discover") return reply({supportedVersions:versions,capabilities:{tools:{}},serverInfo:info});
@@ -69,28 +115,31 @@ export async function serve(request: Request, env: Environment, fetcher: typeof 
     return reply({protocolVersion:versions.includes(version) ? version : "2025-11-25",capabilities:{tools:{}},serverInfo:info});
   }
   if (method === "ping") return reply({});
-  if (method === "tools/list") return reply({ tools:TOOLS });
+  if (method === "tools/list") return reply({ tools:[statusTool, ...TOOLS] });
   if (method !== "tools/call") return error(-32601,"Method not found");
   // Sites verifies the caller before forwarding these platform-owned identity headers.
-  if (!request.headers.get("oai-authenticated-user-id")) return json({error:"ChatGPT sign-in required"},401);
-  if (!TOOLS.some(tool=>tool.name === params?.name)) return error(-32602,"Unknown tool");
+  if (!userId) return json({error:"ChatGPT sign-in required"},401);
   try {
-    // The relay uses a separate, private protocol session with a fixed legacy version.
-    const body = JSON.stringify({jsonrpc:"2.0",id,method,params:{name:params!.name,arguments:params!.arguments ?? {}}});
+    if (!env.DB || !env.MAILBOX_ENCRYPTION_KEY) return reply(failure("Mailbox setup is temporarily unavailable."));
+    if (params?.name === "connection_status") {
+      const configured = await hasCredentials(env.DB,userId);
+      // A signed ping also checks the deployed relay and verification key without contacting Yahoo.
+      const ping = await signedRelay(JSON.stringify({jsonrpc:"2.0",id:1,method:"ping"}),env,fetcher);
+      const pong = ping.ok ? await ping.json() as {result?:unknown} : null;
+      return reply({content:[{type:"text",text:JSON.stringify({mailboxConnected:configured, relayReady:!!pong?.result, setupUrl:SITE_URL+"/"})}]});
+    }
+    if (!TOOLS.some(tool=>tool.name === params?.name)) return error(-32602,"Unknown tool");
+    const mailbox = await loadCredentials(env.DB,env.MAILBOX_ENCRYPTION_KEY,userId);
+    if (!mailbox) return reply(failure(setupHint));
+    const call = {jsonrpc:"2.0",id,method,params:{name:params!.name,arguments:params!.arguments ?? {}}};
+    const body = JSON.stringify({rpc:call, mailbox});
     const response = await signedRelay(body, env, fetcher);
     if (!response.ok) return reply(failure("The mail relay is unavailable. Check the production deployment and its signing key."));
-    const value = await response.json() as { id?:unknown; result?:unknown; error?:unknown };
+    const value = await response.json() as { id?:unknown; result?:Record<string,unknown>; error?:unknown };
     if (value.id !== id || !value.result) return reply(failure("The relay returned an invalid response."));
     return reply(value.result);
   } catch {
     return reply(failure("Could not reach the mail relay. Check deployment settings. If a move was interrupted, search the inbox before retrying."));
   }
 }
-const home = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Yahoo Mail Cleanup</title><style>
-html{color-scheme:light}body{font:17px/1.65 "Inter",system-ui,sans-serif;color:#211836;background:#faf8ff;max-width:40rem;margin:clamp(2rem,10vh,7rem) auto;padding:0 1.4rem}h1{font-size:clamp(2.4rem,7vw,3.6rem);line-height:1.08;letter-spacing:-.05em}h2{font-size:1.2rem;margin-top:2rem}a{color:#5530a1}code{font-size:.9em}blockquote{margin-left:0;border-left:3px solid #9577c7;padding:.25rem 1rem}</style><main>
-<h1>Yahoo Mail Cleanup</h1><p>Review frequent senders in your inbox and file the messages you choose.</p>
-<h2>Connect Yahoo Mail</h2><p>Generate an app password in <a href="https://login.yahoo.com/account/security">Yahoo Account Security</a>. In the <a href="https://vercel.com/nick-cummings-projects-beae60b9/yahoo-mail-mcp/settings/environment-variables">Vercel project settings</a>, set production variables <code>YAHOO_EMAIL</code> and <code>YAHOO_APP_PASSWORD</code>. Redeploy production to apply changes.</p>
-<h2>Start in ChatGPT</h2><p>Open <a href="https://chatgpt.com/plugins">Plugins</a>, select your personal Yahoo Mail Cleanup plugin, and try this prompt.</p>
-<blockquote>Show the most frequent senders in my latest 100 Yahoo inbox messages. Give me two subject lines per sender and suggest which groups to review. Wait for my approval before moving messages.</blockquote>
-<p><a href="https://github.com/nick-cummings/yahoo-mail-mcp">View source and maintenance instructions</a></p></main></html>`;
 export default { fetch(request: Request, env: Environment) { return serve(request, env); } };

@@ -7,7 +7,9 @@
   "scripts": {
     "test": "node --test relay/test/*.test.ts site/*.test.ts",
     "check": "tsc --noEmit",
-    "build:site": "node scripts/build-site.mjs"
+    "build:site": "node scripts/build-site.mjs",
+    "build:relay": "node scripts/build-relay.mjs",
+    "vercel-build": "npm run check && npm run build:relay"
   },
   "dependencies": { "imapflow": "2.12.2" },
   "devDependencies": { "@types/node": "24.19.4", "esbuild": "0.28.2", "typescript": "5.9.3" }

@@ -229,8 +229,7 @@ export async function runWithMailClient(client: MailClient, name: string, args: 
   return runParsed(client, parseRequest(name, args));
 }
 
-export async function runMail(name: string, args: Record<string, unknown>, env: MailEnvironment) {
-  const request = parseRequest(name, args);
+async function withConnection<T>(env: MailEnvironment, operation: (client: ImapFlow) => Promise<T>): Promise<T> {
   if (!env.YAHOO_EMAIL || !env.YAHOO_APP_PASSWORD) throw new MailError("Yahoo credentials have not been configured.");
   const { ImapFlow } = await import("imapflow");
   const client = new ImapFlow({
@@ -243,11 +242,23 @@ export async function runMail(name: string, args: Record<string, unknown>, env: 
   client.on("error", () => {});
   try {
     await client.connect();
-    return await runParsed(client, request);
+    return await operation(client);
   } catch (error) {
     if (error instanceof MailError) throw error;
     throw new MailError("Yahoo could not complete this mailbox request. Check the connection and credentials.");
   } finally {
     client.close();
   }
+}
+
+export async function runMail(name: string, args: Record<string, unknown>, env: MailEnvironment) {
+  const request = parseRequest(name, args);
+  return withConnection(env, client => runParsed(client, request));
+}
+
+export async function checkConnection(env: MailEnvironment) {
+  return withConnection(env, async client => {
+    await client.mailboxOpen("INBOX", { readOnly: true });
+    return { connected: true };
+  });
 }

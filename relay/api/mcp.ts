@@ -1,6 +1,6 @@
 import { verify } from "node:crypto";
 import { TOOLS } from "../../shared/tools.ts";
-import { MailError, runMail } from "../src/mail.ts";
+import { checkConnection, MailError, runMail } from "../src/mail.ts";
 import { SITE_PUBLIC_KEY } from "../src/site-key.ts";
 
 const modernVersion = "2026-07-28";
@@ -18,6 +18,15 @@ type RpcId = string | number | null;
 
 function object(value: unknown): value is ObjectValue {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function mailboxCredentials(value: unknown): MailEnvironment | null {
+  if (!object(value)) return null;
+  const { YAHOO_EMAIL, YAHOO_APP_PASSWORD } = value;
+  if (typeof YAHOO_EMAIL !== "string" || !/^[^@\s]+@[^@\s]+$/.test(YAHOO_EMAIL)
+    || YAHOO_EMAIL.length > 320 || typeof YAHOO_APP_PASSWORD !== "string" || !YAHOO_APP_PASSWORD
+    || YAHOO_APP_PASSWORD.length > 512 || /[\x00-\x1f\x7f]/.test(YAHOO_EMAIL + YAHOO_APP_PASSWORD)) return null;
+  return { YAHOO_EMAIL, YAHOO_APP_PASSWORD };
 }
 
 function errorResponse(id: RpcId, code: number, message: string, status: number, data?: ObjectValue) {
@@ -53,8 +62,8 @@ async function readBody(request: Request): Promise<Buffer | null> {
 export async function handleRequest(
   request: Request,
   publicKey: string,
-  environment: Partial<MailEnvironment>,
-  execute: RunMail,
+  execute: RunMail = runMail,
+  verifyMailbox: (env: MailEnvironment) => Promise<unknown> = checkConnection,
 ): Promise<Response> {
   const timestamp = request.headers.get("x-site-time") ?? "";
   const signature = request.headers.get("x-site-signature") ?? "";
@@ -92,12 +101,16 @@ export async function handleRequest(
   if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
     return httpError(415, "Expected application/json");
   }
-  let rpc: unknown;
+  let payload: unknown;
   try {
-    rpc = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+    payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
   } catch {
     return errorResponse(null, -32700, "Invalid JSON", 400);
   }
+  // Only a signature-verified envelope can supply credentials for this request.
+  const envelope = object(payload) && Object.hasOwn(payload, "rpc") ? payload : null;
+  const rpc = envelope ? envelope.rpc : payload;
+  const mailbox = envelope?.mailbox;
   if (!object(rpc) || rpc.jsonrpc !== "2.0" || typeof rpc.method !== "string") {
     return errorResponse(null, -32600, "Invalid request", 400);
   }
@@ -150,18 +163,28 @@ export async function handleRequest(
       return result({});
     case "tools/list":
       return result({ tools: TOOLS });
+    case "yahoo/check-connection": {
+      const credentials = mailboxCredentials(mailbox);
+      if (!credentials) return errorResponse(id, -32602, "Supply a Yahoo address and app password.", 400);
+      try {
+        await verifyMailbox(credentials);
+        return result({ connected: true });
+      } catch {
+        return errorResponse(id, -32001, "Yahoo connection failed. Check the Yahoo address and app password.", 200);
+      }
+    }
     case "tools/call": {
       const name = params.name;
       const args = params.arguments === undefined ? {} : params.arguments;
       if (typeof name !== "string" || !TOOLS.some(tool => tool.name === name) || !object(args)) {
         return errorResponse(id, -32602, "Unknown tool or invalid arguments", 400);
       }
-      const { YAHOO_EMAIL, YAHOO_APP_PASSWORD } = environment;
-      if (!YAHOO_EMAIL || !YAHOO_APP_PASSWORD) {
-        return result({ isError: true, content: [{ type: "text", text: "Configure the Yahoo mailbox on the relay first." }] });
+      const credentials = mailboxCredentials(mailbox);
+      if (!credentials) {
+        return result({ isError: true, content: [{ type: "text", text: "Connect the Yahoo mailbox in the private Site first." }] });
       }
       try {
-        const value = await execute(name, args, { YAHOO_EMAIL, YAHOO_APP_PASSWORD });
+        const value = await execute(name, args, credentials);
         return result({ content: [{ type: "text", text: JSON.stringify(value) }] });
       } catch (error) {
         const text = error instanceof MailError ? error.message : "Mailbox operation failed.";
@@ -175,9 +198,6 @@ export async function handleRequest(
 
 export default {
   fetch(request: Request) {
-    return handleRequest(request, SITE_PUBLIC_KEY, {
-      YAHOO_EMAIL: process.env.YAHOO_EMAIL,
-      YAHOO_APP_PASSWORD: process.env.YAHOO_APP_PASSWORD,
-    }, runMail);
+    return handleRequest(request, SITE_PUBLIC_KEY);
   },
 };
