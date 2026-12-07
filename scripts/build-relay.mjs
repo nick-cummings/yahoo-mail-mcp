@@ -37,7 +37,7 @@ for (const [path, pkg] of Object.entries(lock.packages)) {
 await cp("relay/src/pdf-worker.mjs", join(output, "pdf-worker.mjs"));
 
 const runtime = createRequire(new URL("../build/relay/mcp.mjs", import.meta.url));
-for (const name of ["imapflow", "html-to-text", "pdfjs-dist/package.json", "@napi-rs/canvas", "nodemailer/lib/mail-composer/index.js"]) {
+for (const name of ["imapflow", "libqp", "html-to-text", "pdfjs-dist/package.json", "@napi-rs/canvas", "nodemailer/lib/mail-composer/index.js"]) {
   assert.ok(runtime.resolve(name).includes("/build/relay/node_modules/"), "Missing packaged dependency: " + name);
 }
 const { default: relay } = await import("../api/mcp.mjs");

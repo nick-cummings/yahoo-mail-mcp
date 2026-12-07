@@ -1,6 +1,6 @@
 {
   "name": "yahoo-mail-mcp",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "type": "module",
   "engines": {
@@ -17,6 +17,7 @@
     "@napi-rs/canvas": "1.2.1",
     "html-to-text": "10.0.1",
     "imapflow": "2.12.2",
+    "libqp": "3.0.2",
     "nodemailer": "10.6.4",
     "pdfjs-dist": "6.5.438"
   },

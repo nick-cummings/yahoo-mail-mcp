@@ -10,7 +10,8 @@ const env = { YAHOO_EMAIL: "me@example.org", YAHOO_APP_PASSWORD: "local-fixture"
 const select = { uid: 4, uidValidity: "13" };
 type Preview = { folder: string; messages: Array<{
   uid: number; body: string; bodyStatus: string; bodyFormat: "plain" | "html" | "mixed" | null;
-  availableBodyFormats: ("plain" | "html")[]; nextOffset: number | null; sourceTruncated: boolean;
+  availableBodyFormats: ("plain" | "html")[]; nextOffset: number | null; sourceTruncated: boolean; sourceStatus?: string;
+  bodyReadHint?: string; htmlSourceParts?: {part:string; status:string; expectedEncodedBytes:number|null; receivedEncodedBytes:number}[];
   attachments: Array<{name: string; type: string}>; flags: string[]; subject: string; from: { address: string }[];
 }>; missingUids: number[] };
 function run(name: string, args: Record<string, unknown>, client: object) {
@@ -62,22 +63,41 @@ test("reads an inline alternative from MIME using real ImapFlow transfer and cha
   assert.equal(message.nextOffset, null);
 });
 
+type SectionRange = { key: string; start: number; maxLength: number };
+
+function htmlSection(part: string, raw: Buffer, encoding = "8bit", maxReplyBytes = Infinity) {
+  const structure: MessageStructureObject = {
+    type: "text/html", part, size: raw.length, encoding, parameters: { charset: "utf-8" },
+  };
+  const ranges: SectionRange[] = [];
+  const fetchOne = async (uid: string | number, query: {bodyParts: (SectionRange | string)[]}, opts: {uid: boolean; binary?: boolean}) => {
+    assert.equal(Number(uid), 4);
+    assert.equal(opts.uid, true);
+    assert.equal(opts.binary, false);
+    assert.equal(query.bodyParts.length, 1);
+    const range = query.bodyParts[0];
+    if (typeof range === "string") {
+      assert.equal(range, part);
+      return {uid: 4, bodyParts: new Map([[part, raw]]), partialOrigins: new Map<string, number>()};
+    }
+    assert.equal(range.key.toLowerCase(), part, "only the selected inline HTML part may be downloaded");
+    assert.ok(range.maxLength > 0);
+    ranges.push(range);
+    return { uid: 4, bodyParts: new Map([[part, raw.subarray(range.start, range.start + Math.min(maxReplyBytes, range.maxLength))]]),
+      partialOrigins: new Map([[part, range.start]]) };
+  };
+  return { structure, fetchOne, ranges };
+}
+
 test("bulk read preserves requested order, strips HTML and skips remote assets, attachments, and missing UIDs", async () => {
+  const html = "<p>Hello &amp; <b>goodbye</b></p><script>ignored()</script><img src='https://example.org/m.jpg'>";
+  const section = htmlSection("2", Buffer.from(Buffer.from(html).toString("base64")), "base64");
   const structure = { type: "multipart/related", parameters: { start: "<root>" }, childNodes: [
-    { part: "1", type: "image/png" }, { part: "2", type: "text/html", id: "<root>" },
+    { part: "1", type: "image/png" }, { ...section.structure, id: "<root>" },
   ] };
   const client = {
-    mailbox: { path: "INBOX" }, usable: true, autoidle() {}, _openDownloads: 0, mailboxOpen: open,
+    mailboxOpen: open, fetchOne: section.fetchOne,
     fetchAll: async () => [{ uid: 4, bodyStructure: structure }, { uid: 9, bodyStructure: { type: "application/pdf" } }],
-    download: ImapFlow.prototype.download,
-    fetchOne: async (uid: string, query: {bodyParts: unknown[]}) => {
-      assert.equal(Number(uid), 4);
-      assert.deepEqual(query.bodyParts, ["2.mime", { key: "2", start: 0, maxLength: 16384 }]);
-      return { uid: 4, size: 500, bodyParts: new Map([
-        ["2.mime", Buffer.from("Content-type: text/html; charset=utf-8\r\nContent-transfer-encoding: base64\r\n\r\n")],
-        ["2", Buffer.from(Buffer.from("<p>Hello &amp; <b>goodbye</b></p><script>ignored()</script><img src='https://example.org/m.jpg'>").toString("base64"))],
-      ]) };
-    },
   };
   const result = await run("bulk_read_mail", { uids: [9, 5, 4], uidValidity: "13" }, client) as Preview;
   assert.deepEqual(result.messages.map(row => row.uid), [9, 4]);
@@ -95,12 +115,13 @@ function statementMailbox() {
     <table><tr><td>&nbsp;</td><td></td><td></td></tr><tr><th>Minimum payment due</th><td>$94</td></tr>
     <tr><th>Payment due date</th><td>December 9</td></tr></table>
     </td></tr></table>`;
+  const section = htmlSection("1.2.2", Buffer.from(html));
   const structure: MessageStructureObject = { type: "multipart/mixed", childNodes: [
     { type: "multipart/alternative", childNodes: [
       { part: "1.1", type: "text/plain" },
       { type: "multipart/related", parameters: { start: "<statement>" }, childNodes: [
         { part: "1.2.1", type: "image/png" },
-        { part: "1.2.2", type: "text/html", id: "<statement>" },
+        { ...section.structure, id: "<statement>" },
       ] },
     ] },
     { part: "2", type: "text/html", disposition: "attachment", dispositionParameters: { filename: "extras.html" } },
@@ -112,10 +133,14 @@ function statementMailbox() {
     ] } },
   ];
   const downloads: string[] = [];
-  const contents = new Map([["4/1.1", plain], ["4/1.2.2", html], ["7/1", "Plain text only"]]);
+  const contents = new Map([["4/1.1", plain], ["7/1", "Plain text only"]]);
   const client = {
     mailboxOpen: open,
     fetchAll: async (uids: number[]) => rows.filter(row => uids.includes(row.uid)),
+    fetchOne: async (...args: Parameters<typeof section.fetchOne>) => {
+      downloads.push(args[0] + "/1.2.2");
+      return section.fetchOne(...args);
+    },
     download: async (uid: string, part: string) => {
       const key = uid + "/" + part;
       downloads.push(key);
@@ -175,6 +200,131 @@ test("bulk_read_mail returns a per-message HTML preview that read_mail can conti
   assert.deepEqual(downloads, ["4/1.2.2", "4/1.2.2"]);
 });
 
+// Long HTML templates can contain hundreds of kilobytes of invisible styling.
+function largeStatementMailbox(styleBytes: number) {
+  const html = '<html><head><style>/*' + "a".repeat(styleBytes) + '*/</style></head>' +
+    '<body><p>🌻 Statement</p><table><tr><th>Minimum payment due</th><td>$73.42</td></tr>' +
+    '<tr><th>Payment due date</th><td>January 17</td></tr></table></body></html>';
+  const encoded = Buffer.from(Buffer.from(html).toString("base64").match(/.{1,76}/g)!.join("\r\n"));
+  const section = htmlSection("1.2", encoded, "base64");
+  const structure: MessageStructureObject = { type: "multipart/mixed", childNodes: [
+    { type: "multipart/alternative", childNodes: [
+      { type: "text/plain", part: "1.1" }, section.structure,
+    ] },
+    { type: "application/pdf", part: "2", disposition: "attachment" },
+  ] };
+  return { mailboxOpen: open, fetchAll: async () => [{ uid: 4, bodyStructure: structure }], fetchOne: section.fetchOne };
+}
+
+test("both read tools recover a late billing table through real base64 decoding and Unicode pagination", async () => {
+  const client = largeStatementMailbox(180 * 1024);
+  const first = (await run("bulk_read_mail", {
+    uids: [4], uidValidity: "13", bodyFormat: "html", maxCharacters: 1,
+  }, client) as Preview).messages[0];
+  assert.equal(first.body, "🌻");
+  assert.equal(first.nextOffset, 1);
+  assert.equal(first.sourceTruncated, false);
+  assert.equal(first.sourceStatus, "complete");
+  const rest = (await run("read_mail", {
+    ...select, bodyFormat: "html", offset: first.nextOffset,
+  }, client) as Preview).messages[0];
+  const complete = (await run("read_mail", { ...select, bodyFormat: "html" }, client) as Preview).messages[0];
+  assert.equal(rest.sourceTruncated, false);
+  assert.equal(rest.nextOffset, null);
+  assert.equal(first.body + rest.body, complete.body);
+  assert.match(complete.body, /Minimum payment due \| \$73\.42/);
+  assert.match(complete.body, /Payment due date \| January 17/);
+});
+
+test("a bulk HTML source limit leaves the larger single-message read available", async () => {
+  const client = largeStatementMailbox(600 * 1024);
+  const preview = (await run("bulk_read_mail", {
+    uids: [4], uidValidity: "13", bodyFormat: "html",
+  }, client) as Preview).messages[0];
+  assert.equal(preview.sourceTruncated, true);
+  assert.equal(preview.sourceStatus, "source_limit");
+  assert.match(preview.bodyReadHint ?? "", /read_mail/);
+  assert.doesNotMatch(preview.body, /73\.42/);
+  const single = (await run("read_mail", { ...select, bodyFormat: "html" }, client) as Preview).messages[0];
+  assert.equal(single.sourceTruncated, false);
+  assert.equal(single.nextOffset, null);
+  assert.match(single.body, /Minimum payment due \| \$73\.42/);
+});
+
+test("short HTML wire replies resume at the number of bytes Yahoo actually returned", async () => {
+  const html = "<p>Statement notification</p><p>Minimum payment due: $73.42</p>";
+  const section = htmlSection("2", Buffer.from(html), "8bit", 37);
+  const client = { mailboxOpen: open, fetchOne: section.fetchOne, fetchAll: async () => [{
+    uid: 4, bodyStructure: {type: "multipart/alternative", childNodes: [{part: "1", type: "text/plain"}, section.structure]},
+  }] };
+  const message = (await run("read_mail", { ...select, bodyFormat: "html" }, client) as Preview).messages[0];
+  assert.match(message.body, /Minimum payment due: \$73\.42/);
+  assert.equal(message.sourceStatus, "complete");
+  assert.equal(message.sourceTruncated, false);
+  assert.deepEqual(section.ranges.map(range => range.start), [0, 37]);
+  assert.deepEqual(message.htmlSourceParts,[{part:"2",status:"complete",expectedEncodedBytes:Buffer.byteLength(html),receivedEncodedBytes:Buffer.byteLength(html)}]);
+});
+
+test("a repeated early EOF leaves the HTML incomplete and does not fabricate a payment amount", async () => {
+  const html = "<p>Minimum payment due: $73.42</p>";
+  const section = htmlSection("2", Buffer.from(html), "8bit");
+  const actualPrefix = Buffer.from("<p>Minimum pay");
+  const client = {
+    mailboxOpen: open, fetchAll: async () => [{ uid: 4, bodyStructure: {type: "multipart/mixed",childNodes: [section.structure]} }],
+    async fetchOne(uid: string | number, query: {bodyParts: (SectionRange | string)[]}, opts: {uid:boolean}) {
+      assert.equal(Number(uid), 4);
+      assert.equal(opts.uid, true);
+      const request = query.bodyParts[0];
+      if (typeof request === "string") {
+        assert.equal(request, "2");
+        return {uid:4,bodyParts:new Map([[request,actualPrefix]])};
+      }
+      assert.equal(request.key, "2");
+      return {uid:4,bodyParts:new Map([["2",request.start === 0 ? actualPrefix : Buffer.alloc(0)]]),
+        partialOrigins:new Map([["2",request.start]])};
+    },
+  };
+  const message = (await run("read_mail", { ...select, bodyFormat: "html" }, client) as Preview).messages[0];
+  assert.equal(message.sourceTruncated, true);
+  assert.equal(message.sourceStatus, "incomplete_fetch");
+  assert.ok(message.bodyReadHint);
+  assert.equal(message.htmlSourceParts?.[0].expectedEncodedBytes,Buffer.byteLength(html));
+  assert.ok(message.htmlSourceParts![0].receivedEncodedBytes < Buffer.byteLength(html));
+  assert.doesNotMatch(message.body, /73\.42/);
+});
+
+test("a rendered HTML page can continue beyond the old Unicode offset limit", async () => {
+  const prefix = "x".repeat(131072) + "🌻";
+  const html = "<p>" + prefix + "Minimum due $73.42</p>";
+  const section = htmlSection("2", Buffer.from(html));
+  const client = { mailboxOpen: open, fetchOne: section.fetchOne, fetchAll: async () => [{
+    uid: 4, bodyStructure: {type: "multipart/mixed", childNodes: [section.structure]},
+  }] };
+  const page = async (offset: number, maxCharacters: number) => (await run("read_mail",
+    {...select, bodyFormat: "html", offset, maxCharacters}, client) as Preview).messages[0];
+  const first = await page(131071, 2);
+  assert.equal(first.body, "x🌻");
+  assert.equal(first.nextOffset, 131073);
+  const next = await page(first.nextOffset, 100);
+  assert.equal(next.body, "Minimum due $73.42");
+  assert.equal(next.nextOffset, null);
+  assert.equal(next.sourceStatus, "complete");
+});
+
+test("bulk reports truncation only when source extends past its byte budget", async () => {
+  const limit = 512 * 1024;
+  const start = "<!--", end = "--><p>Done</p>";
+  for (const extra of [0, 1]) {
+    const source = Buffer.from(start + "x".repeat(limit + extra - start.length - end.length) + end);
+    const section = htmlSection("1.2", source);
+    const client = { mailboxOpen: open, fetchOne: section.fetchOne,
+      fetchAll: async () => [{ uid: 4, bodyStructure: {type: "multipart/mixed", childNodes: [section.structure]} }] };
+    const result = await run("bulk_read_mail", {uids: [4], uidValidity: "13", bodyFormat: "html"}, client) as Preview;
+    assert.equal(result.messages[0].sourceTruncated, extra > 0);
+    if (extra === 0) assert.equal(result.messages[0].body, "Done");
+  }
+});
+
 test("explicit plain format skips an HTML-only body and invalid formats fail before IMAP", async () => {
   const [noPlain] = (await run("read_mail", { ...select, bodyFormat: "plain" }, {
     mailboxOpen: open, fetchAll: async () => [{ uid: 4, bodyStructure: { type: "text/html" } }],
@@ -190,13 +340,15 @@ test("explicit plain format skips an HTML-only body and invalid formats fail bef
 });
 
 test("auto reports mixed when independent inline fragments use different formats", async () => {
+  const section = htmlSection("2", Buffer.from("<p>Additional details</p>"));
   const client = {
-    mailboxOpen: open, fetchAll: async () => [{ uid: 4, bodyStructure: {
-      type: "multipart/mixed", childNodes: [{ type: "text/plain", part: "1" }, { type: "text/html", part: "2" }],
+    mailboxOpen: open, fetchOne: section.fetchOne, fetchAll: async () => [{ uid: 4, bodyStructure: {
+      type: "multipart/mixed", childNodes: [{ type: "text/plain", part: "1" }, section.structure],
     } }],
-    download: async (_uid: string, part: string) => ({
-      content: Readable.from([part === "1" ? "Cover letter" : "<p>Additional details</p>"]),
-    }),
+    download: async (_uid: string, part: string) => {
+      assert.equal(part, "1");
+      return { content: Readable.from(["Cover letter"]) };
+    },
   };
   const [message] = (await run("read_mail", select, client) as Preview).messages;
   assert.equal(message.bodyFormat, "mixed");

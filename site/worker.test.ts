@@ -88,6 +88,7 @@ test("owner's bulk read crosses the signed Site and relay and selects the specif
   const env = fixture();
   await serve(connect("/connect"), env, send, env.now);
   env.advance();
+  const html = Buffer.from("<table><tr><td>Total</td><td>$12</td></tr></table>");
   const client = {
     async mailboxOpen(path: string, options: unknown) {
       assert.equal(path, "Receipts");
@@ -97,13 +98,17 @@ test("owner's bulk read crosses the signed Site and relay and selects the specif
     async fetchAll(uids: number[]) {
       assert.deepEqual(uids, [101, 202]);
       return [{uid: 101, flags: new Set(), envelope: {subject: "Receipt"}, bodyStructure: {
-        type: "multipart/alternative", childNodes: [{ type: "text/plain", part: "1" }, { type: "text/html", part: "2" }],
+        type: "multipart/alternative", childNodes: [{ type: "text/plain", part: "1" }, { type: "text/html", part: "2", size: html.length, encoding:"7bit" }],
       }}];
     },
-    async download(uid: string, part: string) {
-      assert.equal(uid, "101");
-      assert.equal(part, "2");
-      return { content: Readable.from(["<table><tr><td>Total</td><td>$12</td></tr></table>"]) };
+    async fetchOne(uid:number,query:{bodyParts:(string|{key:string,start:number,maxLength:number})[]},options:{uid:boolean}) {
+      assert.equal(Number(uid),101);
+      assert.equal(options.uid,true);
+      const section = query.bodyParts[0];
+      assert.equal(typeof section === "string" ? section : section.key, "2");
+      const start = typeof section === "string" ? 0 : section.start;
+      const limit = typeof section === "string" ? html.length : section.maxLength;
+      return {uid:101, bodyParts:new Map([["2",html.subarray(start,start+limit)]]),partialOrigins:new Map([["2",start]])};
     },
   } as unknown as MailClient;
   const relay: typeof fetch = (input, init) => handleRequest(new Request(input, init), publicPem,
@@ -121,6 +126,8 @@ test("owner's bulk read crosses the signed Site and relay and selects the specif
   assert.equal(result.messages[0].subject, "Receipt");
   assert.equal(result.messages[0].bodyFormat, "html");
   assert.equal(result.messages[0].body, "Total | $12");
+  assert.equal(result.messages[0].sourceStatus,"complete");
+  assert.equal(result.messages[0].htmlSourceParts[0].receivedEncodedBytes,html.length);
   assert.deepEqual(result.missingUids, [202]);
 });
 

@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { domainToASCII } from "node:url";
 import type { MessageAddressObject, MessageStructureObject } from "imapflow";
 import { attachmentInfo, isAttachment } from "./attachments.ts";
+import { readHtmlSource } from "./html-source.ts";
+import { MAX_BODY_OFFSET } from "../../shared/message-tools.ts";
 import { compile } from "html-to-text";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import {
@@ -10,7 +12,9 @@ import {
 } from "./common.ts";
 
 type Environment = { YAHOO_EMAIL: string; YAHOO_APP_PASSWORD: string };
-const SOURCE_BYTES = 128 * 1024;
+const PLAIN_BYTES = 128 * 1024;
+const SINGLE_HTML_BYTES = 4 * 1024 * 1024;
+const BULK_HTML_BYTES = 512 * 1024;
 const MAX_PARTS = 8;
 
 type BodyFormat = "plain" | "html";
@@ -66,46 +70,100 @@ function bodyParts(node: MessageStructureObject | undefined, preference: BodyPre
   return branches.find(parts => parts.length) ?? [];
 }
 
+type SourceStatus = Awaited<ReturnType<typeof readHtmlSource>>["status"] | "part_limit" | "text_limit";
+
+async function plainSource(client:MailClient, uid:number, part:MessageStructureObject, budget:number) {
+  const { content } = await client.download(String(uid),part.part || "1",{
+    uid:true,decodeText:true,chunkSize:16384,maxBytes:budget + 1,
+  });
+  if (!content) return {text:"",decodedBytes:0,status:"unavailable" as const};
+  const chunks:Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of content) {
+    const buffer = Buffer.from(chunk);
+    const count = Math.min(buffer.length,budget - bytes);
+    chunks.push(buffer.subarray(0,count));
+    bytes += count;
+    if (count < buffer.length) return {text:Buffer.concat(chunks,bytes).toString("utf8"),decodedBytes:bytes,status:"source_limit" as const};
+  }
+  return {text:Buffer.concat(chunks,bytes).toString("utf8"),decodedBytes:bytes,status:"complete" as const};
+}
+
 async function inlineBody(client: MailClient, uid: number, structure: MessageStructureObject | undefined,
-  preference: BodyPreference) {
+  preference: BodyPreference, single:boolean) {
   const available = new Set<BodyFormat>();
   const parts = bodyParts(structure, preference, available);
   const rendered = new Set<BodyFormat>();
   const fragments: string[] = [];
-  let remaining = SOURCE_BYTES;
-  let sourceTruncated = parts.length > MAX_PARTS;
-  let unavailable = !structure;
-  for (const part of parts.slice(0, MAX_PARTS)) {
-    if (!remaining) { sourceTruncated = true; break; }
-    // ImapFlow uses BODY.PEEK for partial sections and decodes transfer encoding and charset.
-    const { content } = await client.download(String(uid), part.part || "1", {
-      uid: true, decodeText: true, chunkSize: 16384, maxBytes: remaining + 1,
-    });
-    if (!content) { unavailable = true; continue; }
-    const chunks: Buffer[] = [];
-    let bytes = 0;
-    for await (const chunk of content) {
-      const buffer = Buffer.from(chunk);
-      const available = remaining - bytes;
-      if (buffer.length > available) sourceTruncated = true;
-      chunks.push(buffer.subarray(0, available));
-      bytes += Math.min(buffer.length, available);
-      if (bytes === remaining && sourceTruncated) break;
+  const htmlSourceParts = [];
+  let remaining = single ? SINGLE_HTML_BYTES : BULK_HTML_BYTES;
+  let plainRemaining = PLAIN_BYTES;
+  let sourceStatus:SourceStatus = structure ? "complete" : "unavailable";
+  for (const part of parts.slice(0,MAX_PARTS)) {
+    const format = part.type.toLowerCase() === "text/html" ? "html" : "plain";
+    const budget = format === "html" ? remaining : Math.min(remaining,plainRemaining);
+    if (!budget) { sourceStatus = "source_limit"; break; }
+    let source;
+    if (format === "html") {
+      source = await readHtmlSource(client,uid,part,part === structure,budget);
+      htmlSourceParts.push({part:part.part || "1", status:source.status,
+        expectedEncodedBytes:source.expectedWireBytes,receivedEncodedBytes:source.receivedWireBytes});
+    } else {
+      source = await plainSource(client,uid,part,budget);
+      plainRemaining -= source.decodedBytes;
     }
-    remaining -= bytes;
-    const text = Buffer.concat(chunks, bytes).toString("utf8");
-    const format = part.type.toLowerCase() === "text/plain" ? "plain" : "html";
-    rendered.add(format);
-    fragments.push(format === "plain" ? text : htmlToText(text));
+    remaining -= source.decodedBytes;
+    if (source.status !== "unavailable") {
+      rendered.add(format);
+      fragments.push(format === "html" ? htmlToText(source.text) : source.text);
+    }
+    if (source.status !== "complete") {
+      sourceStatus = source.status;
+      // An absent inline section can have readable siblings in multipart/mixed.
+      if (source.status !== "unavailable") break;
+    }
   }
+  if (sourceStatus === "complete" && parts.length > MAX_PARTS) sourceStatus = "part_limit";
   return {
     text: fragments.join("\n\n").replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ""),
-    sourceTruncated,
+    sourceStatus, htmlSourceParts,
     availableBodyFormats: [...available].sort(),
     bodyFormat: rendered.size > 1 ? "mixed" : [...rendered][0] ?? null,
-    bodyStatus: unavailable ? "unavailable" : parts.length ? "available" :
+    bodyStatus: sourceStatus === "unavailable" ? "unavailable" : parts.length ? "available" :
       available.size ? "format_unavailable" : "no_inline_text",
   };
+}
+
+// Offset and length count Unicode code points. Keep only the requested slice
+// in memory even when several megabytes of HTML produce readable text.
+function bodyPage(text: string, offset: number, limit: number) {
+  let index = 0;
+  let position = 0;
+  let start = text.length;
+  const last = Math.min(offset + limit, MAX_BODY_OFFSET);
+  while (index < text.length && position < last) {
+    if (position === offset) start = index;
+    index += text.codePointAt(index)! > 0xffff ? 2 : 1;
+    position++;
+  }
+  const more = index < text.length;
+  return {
+    body: text.slice(start, index),
+    nextOffset: more && position < MAX_BODY_OFFSET ? position : null,
+    textLimit: more && position === MAX_BODY_OFFSET,
+  };
+}
+
+function readHint(status:SourceStatus,single:boolean,hasHtml:boolean) {
+  switch (status) {
+    case "complete": return undefined;
+    case "incomplete_fetch": return "Yahoo returned only part of the selected body. Retry read_mail at offset 0 with the same bodyFormat.";
+    case "unavailable": return "Yahoo did not return the selected body. Refresh the message selection and retry the read.";
+    case "source_limit": return !single && hasHtml
+      ? "The bulk HTML preview reached its source limit. Use read_mail with the same bodyFormat at offset 0 for a larger read."
+      : "The selected body exceeds the reader’s source limit. Open the original message for the rest.";
+    default: return "The selected body exceeds the reader’s limit. Open the original message for the rest.";
+  }
 }
 
 function headers(addresses?: MessageAddressObject[]) {
@@ -126,7 +184,7 @@ function prepareRead(name: string, args: Record<string, unknown>) {
   const validity = uidValidity(args.uidValidity);
   const limit = args.maxCharacters === undefined ? (single ? 8000 : 3000) :
     integer(args.maxCharacters, "maxCharacters", single ? 20000 : 6000);
-  const offset = args.offset === undefined || args.offset === 0 ? 0 : integer(args.offset, "offset", SOURCE_BYTES);
+  const offset = args.offset === undefined || args.offset === 0 ? 0 : integer(args.offset, "offset", MAX_BODY_OFFSET);
   return async (client: MailClient) => {
     const box = await client.mailboxOpen(path, { readOnly: true });
     if (String(box.uidValidity) !== validity) throw new MailboxChangedError("The folder's UID validity changed. Search it again before reading.");
@@ -137,19 +195,17 @@ function prepareRead(name: string, args: Record<string, unknown>) {
     for (const uid of uids) {
       const row = byUid.get(uid);
       if (!row) { missingUids.push(uid); continue; }
-      const { text, sourceTruncated, ...bodyInfo } = await inlineBody(client, uid, row.bodyStructure, bodyFormat);
-      // Count Unicode code points so split pages preserve non-BMP characters.
-      const chars = Array.from(text);
-      const previewLength = Math.min(SOURCE_BYTES, chars.length);
-      const end = Math.min(previewLength, offset + limit);
+      const { text, sourceStatus:fetchStatus, ...bodyInfo } = await inlineBody(client, uid, row.bodyStructure, bodyFormat, single);
+      const {body,nextOffset,textLimit} = bodyPage(text,offset,limit);
+      const sourceStatus = textLimit && fetchStatus === "complete" ? "text_limit" : fetchStatus;
       messages.push({
         uid, subject: safeText(row.envelope?.subject, 500), from: headers(row.envelope?.from),
         to: headers(row.envelope?.to), cc: headers(row.envelope?.cc), bcc: headers(row.envelope?.bcc),
         date: toIso(row.envelope?.date), receivedAt: toIso(row.internalDate),
         flags: [...(row.flags ?? [])].slice(0, 50).map(flag => safeText(flag, 100)),
         ...attachmentInfo(row.bodyStructure),
-        body: chars.slice(offset, end).join(""), ...bodyInfo, nextOffset: end < previewLength ? end : null,
-        sourceTruncated: sourceTruncated || previewLength < chars.length,
+        body, ...bodyInfo, nextOffset, sourceStatus, sourceTruncated:sourceStatus !== "complete",
+        bodyReadHint:readHint(sourceStatus,single,bodyInfo.htmlSourceParts.length > 0),
       });
     }
     return { folder: path, uidValidity: validity, messages, missingUids };
