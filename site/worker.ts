@@ -10,7 +10,7 @@ const statusTool = {
   annotations: { readOnlyHint:true, destructiveHint:false, idempotentHint:true, openWorldHint:false },
   inputSchema: { type:"object", additionalProperties:false, properties:{} },
 };
-const setupHint = "Connect your Yahoo mailbox on the private setup page: " + SITE_URL + "/. Then retry in ChatGPT.";
+const setupHint = "Open the [private setup page](" + SITE_URL + "/), select Verify and connect, then retry in ChatGPT.";
 type Rpc = { jsonrpc?: string; id?: number | string; method?: string; params?: Record<string, unknown> };
 const noStore = { "cache-control": "no-store" };
 const info = { name: "yahoo-mail-cleanup", version: "1.0.0" };
@@ -18,22 +18,24 @@ const versions = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: noStore });
 const failure = (text: string) => ({ isError: true, content: [{ type: "text", text }] });
 
+class RelayError extends Error { stage:string; constructor(stage:string) { super(stage); this.stage=stage; } }
+
 export async function signedRelay(body: string, env: Environment, fetcher: typeof fetch = fetch) {
-  if (!env.RELAY_ORIGIN || !env.RELAY_SIGNING_KEY) throw new Error("Relay setup incomplete");
+  if (!env.RELAY_ORIGIN || !env.RELAY_SIGNING_KEY) throw new RelayError("relay-configuration");
   const url = new URL(env.RELAY_ORIGIN);
   if (url.protocol !== "https:" || url.href !== url.origin + "/" || !url.hostname.endsWith(".vercel.app")) {
-    throw new Error("Invalid production relay origin");
+    throw new RelayError("relay-origin");
   }
   const timestamp = String(Math.floor(Date.now() / 1000));
   const raw = Uint8Array.from(atob(env.RELAY_SIGNING_KEY), byte => byte.charCodeAt(0));
-  const key = await crypto.subtle.importKey("pkcs8", raw, "Ed25519", false, ["sign"]);
+  const key = await crypto.subtle.importKey("pkcs8", raw, "Ed25519", false, ["sign"]).catch(()=>{ throw new RelayError("signing-key"); });
   const data = new TextEncoder().encode(["yahoo-relay-v1", url.origin, timestamp, body].join("\n"));
   const signature = new Uint8Array(await crypto.subtle.sign("Ed25519", key, data));
   const encoded = btoa(String.fromCharCode(...signature)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
   return fetcher(url.origin + "/api/mcp", {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(48_000),
     headers: { "content-type": "application/json", "x-site-time": timestamp, "x-site-signature": encoded, "mcp-protocol-version": "2025-11-25" }, body,
-  });
+  }).catch(()=>{ throw new RelayError("relay-network"); });
 }
 
 async function readText(request: Request, maxBytes: number): Promise<string> {
@@ -65,6 +67,19 @@ async function readRpc(request: Request): Promise<Rpc> {
 export async function serve(request: Request, env: Environment, fetcher: typeof fetch = fetch) {
   const url = new URL(request.url);
   const userId = request.headers.get("oai-authenticated-user-id");
+  // A private deployment probe checks both runtimes with no user identity or mailbox access.
+  if (url.pathname === "/health" && request.method === "GET") {
+    if (!env.DB || !env.MAILBOX_ENCRYPTION_KEY) return json({relayReady:false,stage:"storage-configuration"},503);
+    try {
+      const ping = await signedRelay(JSON.stringify({jsonrpc:"2.0",id:1,method:"ping"}),env,fetcher);
+      if (!ping.ok) return json({relayReady:false,stage:"relay-response",status:ping.status},503);
+      const data = await ping.json() as {result?:unknown};
+      return json({relayReady:!!data.result},data.result ? 200 : 503);
+    } catch (error) {
+      const stage = error instanceof RelayError ? error.stage : "relay-response";
+      return json({relayReady:false,stage},503);
+    }
+  }
   if (["/", "/connect", "/disconnect"].includes(url.pathname)) {
     if (!userId) return new Response("Sign in to the private ChatGPT Site to connect your mailbox.",{status:401,headers:noStore});
     if (!env.DB || !env.MAILBOX_ENCRYPTION_KEY) return new Response("Mailbox storage is being configured.",{status:503,headers:noStore});

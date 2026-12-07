@@ -70,3 +70,9 @@ test("an invalid Yahoo login never creates a mailbox connection",async()=>{
   assert.doesNotMatch(await response.text(),/fake-test-password/);
   assert.match(await (await serve(call("tools/call","owner"),env,send)).text(),/private setup page/);
 });
+
+test("deployment probe exercises the signed relay without an account or Yahoo login",async()=>{
+  const res=await serve(new Request("https://site.example/health"),fixture(),send);
+  assert.equal(res.status,200);
+  assert.deepEqual(await res.json(),{relayReady:true});
+});
