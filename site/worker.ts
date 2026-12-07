@@ -33,7 +33,7 @@ export async function signedRelay(body: string, env: Environment, fetcher: typeo
   const signature = new Uint8Array(await crypto.subtle.sign("Ed25519", key, data));
   const encoded = btoa(String.fromCharCode(...signature)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
   return fetcher(url.origin + "/api/mcp", {
-    method: "POST", redirect: "error", signal: AbortSignal.timeout(48_000),
+    method: "POST", redirect: "manual", signal: AbortSignal.timeout(48_000),
     headers: { "content-type": "application/json", "x-site-time": timestamp, "x-site-signature": encoded, "mcp-protocol-version": "2025-11-25" }, body,
   }).catch(()=>{ throw new RelayError("relay-network"); });
 }
