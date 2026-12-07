@@ -9,7 +9,8 @@ import { MailError } from "../src/common.ts";
 const env = { YAHOO_EMAIL: "me@example.org", YAHOO_APP_PASSWORD: "local-fixture" };
 const select = { uid: 4, uidValidity: "13" };
 type Preview = { folder: string; messages: Array<{
-  uid: number; body: string; bodyStatus: string; nextOffset: number | null; sourceTruncated: boolean;
+  uid: number; body: string; bodyStatus: string; bodyFormat: "plain" | "html" | "mixed" | null;
+  availableBodyFormats: ("plain" | "html")[]; nextOffset: number | null; sourceTruncated: boolean;
   attachments: Array<{name: string; type: string}>; flags: string[]; subject: string; from: { address: string }[];
 }>; missingUids: number[] };
 function run(name: string, args: Record<string, unknown>, client: object) {
@@ -83,6 +84,122 @@ test("bulk read preserves requested order, strips HTML and skips remote assets, 
   assert.deepEqual(result.missingUids, [5]);
   assert.equal(result.messages[0].bodyStatus, "no_inline_text");
   assert.equal(result.messages[1].body, "Hello & goodbye");
+  assert.equal(result.messages[1].bodyFormat, "html");
+});
+
+// A statement notification like Citi’s has two complete, materially different bodies.
+// The HTML bill sits inside both an email layout table and a related MIME part.
+function statementMailbox() {
+  const plain = "Follow this link to view your message: https://example.invalid/statement.";
+  const html = `<table role="presentation"><tr><td><h2>Your statement</h2>
+    <table><tr><th>Minimum payment due</th><td>$94</td></tr>
+    <tr><th>Payment due date</th><td>December 9</td></tr></table>
+    </td></tr></table>`;
+  const structure: MessageStructureObject = { type: "multipart/mixed", childNodes: [
+    { type: "multipart/alternative", childNodes: [
+      { part: "1.1", type: "text/plain" },
+      { type: "multipart/related", parameters: { start: "<statement>" }, childNodes: [
+        { part: "1.2.1", type: "image/png" },
+        { part: "1.2.2", type: "text/html", id: "<statement>" },
+      ] },
+    ] },
+    { part: "2", type: "text/html", disposition: "attachment", dispositionParameters: { filename: "extras.html" } },
+  ] };
+  const rows = [
+    { uid: 4, bodyStructure: structure },
+    { uid: 7, bodyStructure: { type: "multipart/mixed", childNodes: [
+      { part: "1", type: "text/plain" }, { part: "2", type: "text/html", disposition: "attachment" },
+    ] } },
+  ];
+  const downloads: string[] = [];
+  const contents = new Map([["4/1.1", plain], ["4/1.2.2", html], ["7/1", "Plain text only"]]);
+  const client = {
+    mailboxOpen: open,
+    fetchAll: async (uids: number[]) => rows.filter(row => uids.includes(row.uid)),
+    download: async (uid: string, part: string) => {
+      const key = uid + "/" + part;
+      downloads.push(key);
+      assert.ok(contents.has(key), "Unexpected MIME part requested: " + key);
+      return { content: Readable.from([Buffer.from(contents.get(key)!)]) };
+    },
+  };
+  return { client, downloads, plain };
+}
+
+function checkStatementTable(body: string) {
+  const lines = body.split("\n");
+  const amountRow = lines.findIndex(line => /minimum payment due[ \t|:]+\$94/i.test(line));
+  const dateRow = lines.findIndex(line => /payment due date[ \t|:]+December 9/i.test(line));
+  assert.ok(amountRow >= 0, "Minimum payment amount must remain paired with its label");
+  assert.ok(dateRow > amountRow, "Due date must remain paired with its label on its own row");
+  assert.doesNotMatch(body, /<table|example\.invalid/i);
+}
+
+test("read_mail can recover the statement table after a complete link-only plain-text preview", async () => {
+  const { client, plain, downloads } = statementMailbox();
+  for (const bodyFormat of [undefined, "auto", "plain"]) {
+    const args = bodyFormat ? { ...select, bodyFormat } : select;
+    const [message] = (await run("read_mail", args, client) as Preview).messages;
+    assert.equal(message.body, plain);
+    assert.equal(message.bodyFormat, "plain");
+    assert.deepEqual([...message.availableBodyFormats].sort(), ["html", "plain"]);
+    assert.equal(message.nextOffset, null);
+    assert.equal(message.sourceTruncated, false);
+  }
+  const [message] = (await run("read_mail", { ...select, bodyFormat: "html" }, client) as Preview).messages;
+  assert.equal(message.bodyFormat, "html");
+  assert.equal(message.bodyStatus, "available");
+  assert.equal(message.nextOffset, null);
+  assert.equal(message.sourceTruncated, false);
+  checkStatementTable(message.body);
+  assert.deepEqual(downloads, ["4/1.1", "4/1.1", "4/1.1", "4/1.2.2"]);
+});
+
+test("bulk_read_mail returns a per-message HTML preview that read_mail can continue in the same format", async () => {
+  const { client, downloads } = statementMailbox();
+  const bulk = await run("bulk_read_mail", { uidValidity: "13", uids: [7, 4], bodyFormat: "html", maxCharacters: 21 }, client) as Preview;
+  assert.deepEqual(bulk.messages.map(row => row.uid), [7, 4]);
+  const [plainOnly, bill] = bulk.messages;
+  assert.equal(plainOnly.bodyFormat, null);
+  assert.equal(plainOnly.body, "");
+  assert.equal(plainOnly.bodyStatus, "format_unavailable");
+  assert.deepEqual(plainOnly.availableBodyFormats, ["plain"]);
+  assert.equal(plainOnly.nextOffset, null);
+  assert.equal(bill.bodyFormat, "html");
+  assert.equal(bill.nextOffset, 21);
+  assert.equal(bill.bodyStatus, "available");
+  const [next] = (await run("read_mail", { ...select, bodyFormat: "html", offset: bill.nextOffset }, client) as Preview).messages;
+  assert.equal(next.nextOffset, null);
+  checkStatementTable(bill.body + next.body);
+  assert.deepEqual(downloads, ["4/1.2.2", "4/1.2.2"]);
+});
+
+test("explicit plain format skips an HTML-only body and invalid formats fail before IMAP", async () => {
+  const [noPlain] = (await run("read_mail", { ...select, bodyFormat: "plain" }, {
+    mailboxOpen: open, fetchAll: async () => [{ uid: 4, bodyStructure: { type: "text/html" } }],
+  }) as Preview).messages;
+  assert.equal(noPlain.bodyFormat, null);
+  assert.equal(noPlain.body, "");
+  assert.equal(noPlain.bodyStatus, "format_unavailable");
+  assert.deepEqual(noPlain.availableBodyFormats, ["html"]);
+  for (const bodyFormat of ["raw", null, false]) {
+    assert.throws(() => prepareMessage("read_mail", { ...select, bodyFormat }), MailError);
+    assert.throws(() => prepareMessage("bulk_read_mail", { uidValidity: "13", uids: [4], bodyFormat }), MailError);
+  }
+});
+
+test("auto reports mixed when independent inline fragments use different formats", async () => {
+  const client = {
+    mailboxOpen: open, fetchAll: async () => [{ uid: 4, bodyStructure: {
+      type: "multipart/mixed", childNodes: [{ type: "text/plain", part: "1" }, { type: "text/html", part: "2" }],
+    } }],
+    download: async (_uid: string, part: string) => ({
+      content: Readable.from([part === "1" ? "Cover letter" : "<p>Additional details</p>"]),
+    }),
+  };
+  const [message] = (await run("read_mail", select, client) as Preview).messages;
+  assert.equal(message.bodyFormat, "mixed");
+  assert.match(message.body, /Cover letter\s+Additional details/);
 });
 
 test("caps a body and paginates at a Unicode boundary", async () => {

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { domainToASCII } from "node:url";
 import type { MessageAddressObject, MessageStructureObject } from "imapflow";
-import { convert } from "html-to-text";
+import { compile } from "html-to-text";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import {
   checkKeys, folderName, integer, MailError, safeText, selectedUids, toIso, uidValidity, MAX_UID, type MailClient,
@@ -36,27 +36,55 @@ function attachmentInfo(root: MessageStructureObject | undefined) {
   return { attachments, attachmentsTruncated: false };
 }
 
-// Attachments (including attached messages and named text files) must never become the message body.
-function bodyParts(node: MessageStructureObject | undefined): MessageStructureObject[] {
+type BodyFormat = "plain" | "html";
+type BodyPreference = BodyFormat | "auto";
+
+const htmlToText = compile({
+  wordwrap: false,
+  selectors: [
+    { selector: "img", format: "skip" },
+    { selector: "a", options: { ignoreHref: true } },
+    { selector: "tr", format: "block", options: { leadingLineBreaks: 1, trailingLineBreaks: 1 } },
+    // Mail often wraps real tables inside single-cell layout tables. Emit boundaries
+    // between adjacent cells without allocating a grid or trusting row/column spans.
+    ...["td + td", "th + td", "td + th", "th + th"].map(selector =>
+      ({ selector, format: "inlineSurround", options: { prefix: " | " } })),
+    ...["td > div", "td > p", "th > div", "th > p"].map(selector =>
+      ({ selector, format: "inlineSurround", options: { suffix: " " } })),
+  ],
+});
+
+// Track the offered formats while picking one branch of each multipart/alternative.
+// Inline fragments of multipart/mixed can be independent parts of the same message.
+function bodyParts(node: MessageStructureObject | undefined, preference: BodyPreference,
+  available: Set<BodyFormat>): MessageStructureObject[] {
   if (!node || isAttachment(node)) return [];
   const type = node.type.toLowerCase();
-  if (type === "text/plain" || type === "text/html") return [node];
+  if (type === "text/plain" || type === "text/html") {
+    const format = type === "text/plain" ? "plain" : "html";
+    available.add(format);
+    return preference === "auto" || preference === format ? [node] : [];
+  }
   if (!type.startsWith("multipart/")) return [];
   const children = node.childNodes ?? [];
   if (type === "multipart/related") {
     const id = node.parameters?.start;
-    return bodyParts(children.find(child => id && child.id === id) ?? children[0]);
+    return bodyParts(children.find(child => id && child.id === id) ?? children[0], preference, available);
   }
-  if (type === "multipart/alternative") {
-    const alternatives = children.map(bodyParts);
-    return alternatives.find(parts => parts.some(part => part.type.toLowerCase() === "text/plain")) ??
-      alternatives.find(parts => parts.length) ?? [];
+  const branches = children.map(child => bodyParts(child, preference, available));
+  if (type !== "multipart/alternative") return branches.flat();
+  if (preference === "auto") {
+    const plain = branches.find(parts => parts.some(part => part.type.toLowerCase() === "text/plain"));
+    if (plain) return plain;
   }
-  return children.flatMap(bodyParts);
+  return branches.find(parts => parts.length) ?? [];
 }
 
-async function inlineBody(client: MailClient, uid: number, structure: MessageStructureObject | undefined) {
-  const parts = bodyParts(structure);
+async function inlineBody(client: MailClient, uid: number, structure: MessageStructureObject | undefined,
+  preference: BodyPreference) {
+  const available = new Set<BodyFormat>();
+  const parts = bodyParts(structure, preference, available);
+  const rendered = new Set<BodyFormat>();
   const fragments: string[] = [];
   let remaining = SOURCE_BYTES;
   let sourceTruncated = parts.length > MAX_PARTS;
@@ -80,13 +108,17 @@ async function inlineBody(client: MailClient, uid: number, structure: MessageStr
     }
     remaining -= bytes;
     const text = Buffer.concat(chunks, bytes).toString("utf8");
-    fragments.push(part.type.toLowerCase() === "text/plain" ? text : convert(text, {
-      wordwrap: false, selectors: [{ selector: "img", format: "skip" }, { selector: "a", options: { ignoreHref: true } }],
-    }));
+    const format = part.type.toLowerCase() === "text/plain" ? "plain" : "html";
+    rendered.add(format);
+    fragments.push(format === "plain" ? text : htmlToText(text));
   }
   return {
     text: fragments.join("\n\n").replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ""),
-    sourceTruncated, bodyStatus: unavailable ? "unavailable" : parts.length ? "available" : "no_inline_text",
+    sourceTruncated,
+    availableBodyFormats: [...available].sort(),
+    bodyFormat: rendered.size > 1 ? "mixed" : [...rendered][0] ?? null,
+    bodyStatus: unavailable ? "unavailable" : parts.length ? "available" :
+      available.size ? "format_unavailable" : "no_inline_text",
   };
 }
 
@@ -98,8 +130,12 @@ function headers(addresses?: MessageAddressObject[]) {
 
 function prepareRead(name: string, args: Record<string, unknown>) {
   const single = name === "read_mail";
-  checkKeys(args, ["folder", "uidValidity", "maxCharacters", ...(single ? ["uid", "offset"] : ["uids"])]);
+  checkKeys(args, ["folder", "uidValidity", "maxCharacters", "bodyFormat", ...(single ? ["uid", "offset"] : ["uids"])]);
   const uids = single ? [integer(args.uid, "uid", MAX_UID)] : selectedUids(args, 10);
+  const { bodyFormat = "auto" } = args;
+  if (bodyFormat !== "auto" && bodyFormat !== "plain" && bodyFormat !== "html") {
+    throw new MailError("bodyFormat must be auto, plain, or html.");
+  }
   const path = folderName(args.folder, "INBOX");
   const validity = uidValidity(args.uidValidity);
   const limit = args.maxCharacters === undefined ? (single ? 8000 : 3000) :
@@ -115,7 +151,7 @@ function prepareRead(name: string, args: Record<string, unknown>) {
     for (const uid of uids) {
       const row = byUid.get(uid);
       if (!row) { missingUids.push(uid); continue; }
-      const { text, bodyStatus, sourceTruncated } = await inlineBody(client, uid, row.bodyStructure);
+      const { text, sourceTruncated, ...bodyInfo } = await inlineBody(client, uid, row.bodyStructure, bodyFormat);
       // Count Unicode code points so split pages preserve non-BMP characters.
       const chars = Array.from(text);
       const previewLength = Math.min(SOURCE_BYTES, chars.length);
@@ -126,7 +162,7 @@ function prepareRead(name: string, args: Record<string, unknown>) {
         date: toIso(row.envelope?.date), receivedAt: toIso(row.internalDate),
         flags: [...(row.flags ?? [])].slice(0, 50).map(flag => safeText(flag, 100)),
         ...attachmentInfo(row.bodyStructure),
-        body: chars.slice(offset, end).join(""), bodyStatus, nextOffset: end < previewLength ? end : null,
+        body: chars.slice(offset, end).join(""), ...bodyInfo, nextOffset: end < previewLength ? end : null,
         sourceTruncated: sourceTruncated || previewLength < chars.length,
       });
     }

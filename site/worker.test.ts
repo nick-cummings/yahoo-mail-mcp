@@ -1,3 +1,4 @@
+import { Readable } from "node:stream";
 import { TOOLS } from "../shared/tools.ts";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
@@ -98,7 +99,14 @@ test("owner's bulk read crosses the signed Site and relay and selects the specif
     },
     async fetchAll(uids: number[]) {
       assert.deepEqual(uids, [101, 202]);
-      return [{uid: 101, flags: new Set(), envelope: {subject: "Receipt"}}];
+      return [{uid: 101, flags: new Set(), envelope: {subject: "Receipt"}, bodyStructure: {
+        type: "multipart/alternative", childNodes: [{ type: "text/plain", part: "1" }, { type: "text/html", part: "2" }],
+      }}];
+    },
+    async download(uid: string, part: string) {
+      assert.equal(uid, "101");
+      assert.equal(part, "2");
+      return { content: Readable.from(["<table><tr><td>Total</td><td>$12</td></tr></table>"]) };
     },
   } as unknown as MailClient;
   const relay: typeof fetch = (input, init) => handleRequest(new Request(input, init), publicPem,
@@ -106,7 +114,7 @@ test("owner's bulk read crosses the signed Site and relay and selects the specif
   const request = new Request("https://site.example/mcp", {
     method: "POST", headers: {"oai-authenticated-user-id": "owner"},
     body: JSON.stringify({jsonrpc: "2.0", id: 4, method: "tools/call", params: {
-      name: "bulk_read_mail", arguments: {folder: "Receipts", uidValidity: "74", uids: [101, 202]},
+      name: "bulk_read_mail", arguments: {folder: "Receipts", uidValidity: "74", uids: [101, 202], bodyFormat: "html"},
     }}),
   });
   const response = await serve(request, env, relay);
@@ -114,5 +122,17 @@ test("owner's bulk read crosses the signed Site and relay and selects the specif
   assert.equal(rpc.result.isError, undefined);
   const result = JSON.parse(rpc.result.content[0].text);
   assert.equal(result.messages[0].subject, "Receipt");
+  assert.equal(result.messages[0].bodyFormat, "html");
+  assert.equal(result.messages[0].body, "Total | $12");
   assert.deepEqual(result.missingUids, [202]);
+});
+
+test("both published read schemas expose the same optional bodyFormat selector", async () => {
+  const data = await (await serve(call("tools/list"), {})).json();
+  for (const name of ["read_mail", "bulk_read_mail"]) {
+    const schema = data.result.tools.find((tool: {name: string}) => tool.name === name).inputSchema;
+    assert.deepEqual(schema.properties.bodyFormat.enum, ["auto", "plain", "html"]);
+    assert.equal(schema.properties.bodyFormat.default, "auto");
+    assert.ok(!schema.required.includes("bodyFormat"));
+  }
 });

@@ -41,7 +41,7 @@ Search starts in INBOX by default. Use the exact path from `list_folders` to wor
 
 Search and sender summary return `nextBeforeUid`. Follow it even after an empty page to traverse older Yahoo IMAP-visible messages. Search returns up to 100 headers per page. Sender counts cover up to 200 headers per page. Sort uses `nextCursor` with the same filters and order, and excludes arrivals after its first page. Narrow the search if it matches more than 1,000 messages.
 
-A UID identifies a message inside one folder. For reading and changing messages, copy the source folder’s `uidValidity` and the message UIDs from a recent result. If Yahoo changes the validity, search again. Reading preserves the unread state. HTML-only mail is converted to text. `sourceTruncated` indicates a bounded source preview. Attachments are described by metadata.
+A UID identifies a message inside one folder. For reading and changing messages, copy the source folder’s `uidValidity` and the message UIDs from a recent result. If Yahoo changes the validity, search again. Reading preserves the unread state. Both read tools accept `bodyFormat`. The default, `auto`, prefers plain text when a message offers both formats. Choose `html` to return the embedded HTML as readable text with separate table rows and cells. Choose `plain` to request just the plain-text version. Each result identifies the format read and lists `availableBodyFormats`. A complete plain-text version can be a link-only notice while the HTML contains the bill. If HTML is available, read it from offset 0. Continue a preview with the same format and `nextOffset`. The pagination and `sourceTruncated` fields describe the selected version. Attachments are described by metadata.
 
 ### Changing mail
 
