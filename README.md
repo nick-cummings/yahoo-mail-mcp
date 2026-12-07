@@ -1,10 +1,10 @@
 # Yahoo Mail Assistant
 
-A personal ChatGPT plugin for reviewing a Yahoo inbox and filing selected messages. The server reads message headers, groups senders, and moves up to 100 approved messages at a time to **Cleanup Review** or Yahoo’s **Spam** folder. A Yahoo app password and an eligible personal Vercel account are sufficient. There is no paid mailbox connector or AI API dependency.
+A personal ChatGPT plugin for searching and reading Yahoo Mail, organizing messages and folders, and saving drafts. Ask in plain language, for example, “Find unread invoices from Acme, read the latest three, and draft a reply to the newest one.” A Yahoo app password and an eligible personal Vercel account are sufficient. There is no paid mailbox connector or AI API dependency.
 
 ## How it fits together
 
-ChatGPT authenticates the owner of a private ChatGPT Site. The Site provides four mailbox tools and a connection-status tool. It signs requests to the relay with Ed25519. A Vercel Node.js function verifies the signature, destination and timestamp before connecting to Yahoo over IMAP/TLS. The private setup page checks your Yahoo login before saving it. The Site encrypts each account’s Yahoo credentials in its D1 database with AES-256-GCM. The database key and private signing key are separate Site secrets. After authenticating the caller, the Site passes the mailbox credential to the relay over TLS for that request. The repository contains the public verification key. Mail data is returned to the chat. The project stores no message bodies, subject lines, or mail-content logs.
+ChatGPT authenticates the owner of a private ChatGPT Site. The Site provides fifteen mailbox tools and a connection-status tool. It signs requests to the relay with Ed25519. A Vercel Node.js function verifies the signature, destination and timestamp before connecting to Yahoo over IMAP/TLS. The private setup page checks your Yahoo login before saving it. The Site encrypts each account’s Yahoo credentials in its D1 database with AES-256-GCM. The database key and private signing key are separate Site secrets. After authenticating the caller, the Site passes the mailbox credential to the relay over TLS for that request. The repository contains the public verification key. Mail data is returned to the chat. The project stores no message bodies, subject lines, or mail-content logs.
 
 The two deployments serve different purposes. ChatGPT Sites provides the private plugin and user authentication. Vercel provides the outbound TCP connection to Yahoo, which Sites does not support. Keep the Site’s audience set to **Only me**. The private Site audience controls who is authorized to use this single mailbox.
 
@@ -16,19 +16,42 @@ The two deployments serve different purposes. ChatGPT Sites provides the private
 
 ## Tools
 
-| Tool | Result |
+| Tool | What it does |
 | --- | --- |
-| `connection_status` | Your setup link, saved connection status and relay readiness. |
-| `search_mail` | Sender address, display name, subject, received date and UID. Filters include sender, subject and received date. |
-| `summarize_senders` | Sender counts and up to two example subjects from one page. Combine pages for a wider analysis. |
-| `move_to_review` | Moves selected inbox UIDs into **Cleanup Review** and creates that folder on first use. |
-| `move_to_spam` | Moves selected inbox UIDs into the folder Yahoo identifies as Junk. Yahoo sets that folder’s retention policy. |
+| `connection_status` | Check whether this account has a saved mailbox connection and whether both deployments have the same set of tools. |
+| `list_folders` | List exact folder paths, special uses, available counts, unread counts, and UID validity values. |
+| `search_mail` | Find messages by sender, recipient (any of To/Cc/Bcc or an individual field), subject, body, keyword, received-date range, read state, or star. Returns headers, flags, sizes, and UIDs. |
+| `sort_mail` | Sort up to 1,000 matching messages by received date, sender address, subject, or size in either direction. |
+| `summarize_senders` | Count senders and show up to two example subjects per sender in one page of matching results. |
+| `read_mail` | Read a message’s headers and decoded inline text and list its attachments. Page through available text with `nextOffset`. |
+| `bulk_read_mail` | Read previews of up to 10 selected UIDs from one folder in input order. Reports missing UIDs. |
+| `create_folder` | Create a custom folder. Use the server’s hierarchy delimiter for nested paths. |
+| `move_mail` | Move selected messages from a source folder into an existing destination folder. |
+| `move_to_review` | Move a selection into **Cleanup Review**, creating the folder on first use. |
+| `move_to_trash` | File a selection in Yahoo’s designated Trash folder. |
+| `move_to_spam` | File a selection in Yahoo’s designated Junk folder. |
+| `set_mail_flags` | Mark selected messages read or unread, or star or unstar them. |
+| `delete_mail` | Permanently delete selected UIDs with explicit confirmation. Requires UIDPLUS for targeted deletion. |
+| `delete_folder` | Permanently remove a confirmed custom leaf folder. A folder observed to contain mail requires additional approval to remove its contents. |
+| `draft_email` | Save an unsent plain-text draft in Yahoo Drafts with optional To, Cc, Bcc, and subject. Each successful call creates a draft. |
 
-Use the `nextBeforeUid` returned by a search or summary to page backward, including after a sparse empty page. Results cover messages Yahoo exposes over standard IMAP. Pass the original `uidValidity` and explicit UIDs from a search when filing mail. If Yahoo resets the mailbox, repeat the search. A move can report already absent or unconfirmed UIDs after concurrent changes or a dropped connection. Refresh before retrying. The tools work on headers, so ambiguous messages should be reviewed in Yahoo. Posting a request never sends an email or permanently erases a message.
+### Selecting and reading mail
+
+Search starts in INBOX by default. Use the exact path from `list_folders` to work elsewhere. Filters combine with AND. A keyword searches headers and body. The recipient filter matches any stored To, Cc or Bcc header. Bcc availability depends on what the stored message contains.
+
+Search and sender summary return `nextBeforeUid`. Follow it even after an empty page to traverse older Yahoo IMAP-visible messages. Search returns up to 100 headers per page. Sender counts cover up to 200 headers per page. Sort uses `nextCursor` with the same filters and order, and excludes arrivals after its first page. Narrow the search if it matches more than 1,000 messages.
+
+A UID identifies a message inside one folder. For reading and changing messages, copy the source folder’s `uidValidity` and the message UIDs from a recent result. If Yahoo changes the validity, search again. Reading preserves the unread state. HTML-only mail is converted to text. `sourceTruncated` indicates a bounded source preview. Attachments are described by metadata.
+
+### Changing mail
+
+Message moves, permanent deletes, and flag changes take either one `uid` or a list of 1–100 distinct `uids` per call. A move or delete can report already-absent or unconfirmed items after concurrent changes or an interrupted connection. Check the affected folders before retrying. After an uncertain draft append, check Drafts for the returned Message-ID to avoid saving a duplicate.
+
+Trash and Junk follow Yahoo’s retention policy. Permanent message deletion bypasses Trash and requires `confirmPermanent: true`. Folder deletion requires the exact path, current UID validity and `confirmDelete: true`. To delete a folder already containing messages, also pass `deleteContents: true`. IMAP deletes a folder by path, so new mail arriving between the count check and deletion is included. System folders, their descendants and folders with children are protected.
 
 ## Maintain
 
-Use Node 24. Run `npm ci`, `npm run check`, `npm test`, and `npm run build:site`. Tests use a simulated mailbox and exercise the signed request end to end. The API entry point for Vercel is `api/mcp.mjs`. Mail behavior is in `relay/src/mail.ts`; tool schemas are in `shared/tools.ts`. Merging to `main` redeploys the linked Vercel project. GitHub review is especially important for this repo because production code can access mail.
+Use Node 24. Run `npm ci`, `npm run check`, `npm test`, `npm run build:site`, and `npm run build:relay`. Tests use simulated mailboxes, exercise signed requests between the Site and relay, and verify targeted deletion over a local IMAP connection. The API entry point for Vercel is `api/mcp.mjs`. Mail behavior lives in `relay/src/query.ts`, `messages.ts`, and `organize.ts`. Their corresponding declarations in `shared/*-tools.ts` feed the shared catalog in `shared/tools.ts`. Merging to `main` redeploys the linked Vercel project. GitHub review is especially important for this repo because production code can access mail.
 
 For changes to the Site UI, tool names or schemas, also publish a new version of the existing private ChatGPT Site from this project. In ChatGPT ask to update the **Yahoo Mail Assistant** Site from the current GitHub revision, run the Site build, and republish it privately. Sites refreshes the plugin tool declaration on publication.
 

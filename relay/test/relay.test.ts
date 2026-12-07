@@ -1,3 +1,4 @@
+import { MAX_ENVELOPE_BYTES } from "../../shared/protocol.ts";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign } from "node:crypto";
 import test from "node:test";
@@ -45,7 +46,7 @@ test("expired, future-dated, wrong-key, changed-body and wrong-origin signatures
 });
 
 test("body limits apply to both declared and actual length", async () => {
-  const body = "a".repeat(32 * 1024 + 1);
+  const body = "a".repeat(MAX_ENVELOPE_BYTES + 1);
   const headerCases: Record<string, string>[] = [{}, { "content-length": String(body.length) }];
   for (const headers of headerCases) {
     const response = await handleRequest(signed(body, { headers }), publicPem, unexpectedMail);

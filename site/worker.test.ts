@@ -1,7 +1,10 @@
+import { TOOLS } from "../shared/tools.ts";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { runWithMailClient } from "../relay/src/mail.ts";
+import type { MailClient } from "../relay/src/common.ts";
 import { serve } from "./worker.ts";
 import { handleRequest } from "../relay/api/mcp.ts";
 import type { VaultDB } from "./vault.ts";
@@ -39,8 +42,8 @@ const send:typeof fetch=async(input,init)=>handleRequest(new Request(input,init)
 
 test("discovery works before mailbox configuration, but mail calls require verified identity",async()=>{
   const res=await serve(call("tools/list"),{});
-  const data=await res.json() as {result:{tools:unknown[]}};
-  assert.equal(data.result.tools.length,5);
+  const data=await res.json() as {result:{tools:{name:string}[]}};
+  assert.deepEqual(data.result.tools.map(tool => tool.name), ["connection_status", ...TOOLS.map(tool => tool.name)]);
   assert.equal((await serve(call("tools/call"),fixture(),send)).status,401);
 });
 test("first-use directs the signed-in account to private setup",async()=>{
@@ -74,5 +77,42 @@ test("an invalid Yahoo login never creates a mailbox connection",async()=>{
 test("deployment probe exercises the signed relay without an account or Yahoo login",async()=>{
   const res=await serve(new Request("https://site.example/health"),fixture(),send);
   assert.equal(res.status,200);
-  assert.deepEqual(await res.json(),{relayReady:true});
+  assert.deepEqual(await res.json(),{relayReady:true,tools:["connection_status", ...TOOLS.map(tool => tool.name)]});
+});
+
+test("deployment probe detects a relay still serving the previous catalog", async () => {
+  const oldRelay: typeof fetch = async () => Response.json({result:{tools:[{name:"search_mail"}]}});
+  const result = await serve(new Request("https://site.example/health"), fixture(), oldRelay);
+  assert.equal(result.status, 503);
+  assert.equal((await result.json()).stage, "tool-catalog-mismatch");
+});
+
+test("owner's bulk read crosses the signed Site and relay and selects the specified folder read-only", async () => {
+  const env = fixture();
+  await serve(connect("/connect"), env, send);
+  const client = {
+    async mailboxOpen(path: string, options: unknown) {
+      assert.equal(path, "Receipts");
+      assert.deepEqual(options, {readOnly: true});
+      return { uidValidity: 74n };
+    },
+    async fetchAll(uids: number[]) {
+      assert.deepEqual(uids, [101, 202]);
+      return [{uid: 101, flags: new Set(), envelope: {subject: "Receipt"}}];
+    },
+  } as unknown as MailClient;
+  const relay: typeof fetch = (input, init) => handleRequest(new Request(input, init), publicPem,
+    (name, args, credentials) => runWithMailClient(client, name, args, credentials));
+  const request = new Request("https://site.example/mcp", {
+    method: "POST", headers: {"oai-authenticated-user-id": "owner"},
+    body: JSON.stringify({jsonrpc: "2.0", id: 4, method: "tools/call", params: {
+      name: "bulk_read_mail", arguments: {folder: "Receipts", uidValidity: "74", uids: [101, 202]},
+    }}),
+  });
+  const response = await serve(request, env, relay);
+  const rpc = await response.json();
+  assert.equal(rpc.result.isError, undefined);
+  const result = JSON.parse(rpc.result.content[0].text);
+  assert.equal(result.messages[0].subject, "Receipt");
+  assert.deepEqual(result.missingUids, [202]);
 });

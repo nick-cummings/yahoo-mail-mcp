@@ -12,7 +12,7 @@ function fixture(overrides: Record<string, unknown> = {}) {
       return { uidValidity: 17n, uidNext: 25_001, exists: 13 };
     },
     async search(query: unknown, options: { uid: boolean }) {
-      assert.deepEqual(options, { uid: true });
+      assert.deepEqual(options, { uid: true, strict: true });
       state.queries.push(query);
       return [24_940, 24_950, 25_000];
     },
@@ -22,7 +22,7 @@ function fixture(overrides: Record<string, unknown> = {}) {
       return { uid: 1 };
     },
     async fetchAll(uids: number[], fields: unknown, options: { uid: boolean }) {
-      assert.deepEqual(fields, { uid: true, envelope: true, internalDate: true });
+      assert.deepEqual(fields, { uid: true, envelope: true, internalDate: true, flags: true, size: true });
       assert.deepEqual(options, { uid: true });
       return uids.map(uid => ({
         uid, envelope: { from: [{ address: "info@example.com" }], subject: "Offer " + uid },
@@ -30,7 +30,7 @@ function fixture(overrides: Record<string, unknown> = {}) {
       }));
     },
     async list() { return [{ path: "Bulk", flags: new Set(["\\Junk"]) }]; },
-    async mailboxCreate(path: string) { state.creates.push(path); },
+    async mailboxCreate(path: string) { state.creates.push(path); return { path, created: true }; },
     async messageMove(uids: number[], target: string, options: { uid: boolean }) {
       assert.ok(["Cleanup Review", "Bulk"].includes(target));
       assert.deepEqual(options, { uid: true });
@@ -47,7 +47,7 @@ test("search uses a bounded UID window, returns newest first and a continuation"
   const result = await run("search_mail", { limit: 2, from: "business", before: "2026-02-01" });
   assert.equal(state.readOnly, true);
   assert.deepEqual(state.queries, [{ from: "business", before: new Date("2026-02-01T00:00:00Z"), uid: "15001:25000" }]);
-  assert("messages" in result);
+  assert("messages" in result && "nextBeforeUid" in result);
   assert.deepEqual(result.messages.map(message => message.uid), [25_000, 24_950]);
   assert.equal(result.nextBeforeUid, 24_950);
   assert.equal(result.uidValidity, "17");
@@ -56,10 +56,10 @@ test("search uses a bounded UID window, returns newest first and a continuation"
 test("an empty high UID window still leads to older matching mail; at UID 1 pagination ends", async () => {
   const { run } = fixture({ search: async () => [] });
   const result = await run("search_mail", {});
-  assert("messages" in result);
+  assert("messages" in result && "nextBeforeUid" in result);
   assert.equal(result.nextBeforeUid, 15_001);
   const final = await run("search_mail", { beforeUid: 2 });
-  assert("messages" in final);
+  assert("messages" in final && "nextBeforeUid" in final);
   assert.equal(final.nextBeforeUid, null);
 });
 
@@ -127,7 +127,7 @@ test("never substitute a guessed spam folder or report unknown move outcomes as 
 test("pagination stops at Yahoo's oldest visible UID even when older messages exist on the web", async () => {
   const { run, state } = fixture({ fetchOne: async () => ({ uid: 23_000 }), search: async () => [] });
   const result = await run("search_mail", { beforeUid: 10_000 });
-  assert("messages" in result);
+  assert("messages" in result && "nextBeforeUid" in result);
   assert.equal(result.oldestVisibleUid, 23_000);
   assert.equal(result.nextBeforeUid, null);
   assert.equal(result.scannedUidRange, null);

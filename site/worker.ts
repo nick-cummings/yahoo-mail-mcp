@@ -1,3 +1,4 @@
+import { MAX_RPC_BYTES, SERVER_INFO as info } from "../shared/protocol.ts";
 import { TOOLS } from "../shared/tools.ts";
 
 import { clearCredentials, hasCredentials, loadCredentials, normalizeCredentials, saveCredentials, type VaultDB } from "./vault.ts";
@@ -13,7 +14,6 @@ const statusTool = {
 const setupHint = "Open the [private setup page](" + SITE_URL + "/), select Verify and connect, then retry in ChatGPT.";
 type Rpc = { jsonrpc?: string; id?: number | string; method?: string; params?: Record<string, unknown> };
 const noStore = { "cache-control": "no-store" };
-const info = { name: "yahoo-mail-assistant", title: "Yahoo Mail Assistant", version: "1.0.0" };
 const versions = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: noStore });
 const failure = (text: string) => ({ isError: true, content: [{ type: "text", text }] });
@@ -38,6 +38,18 @@ export async function signedRelay(body: string, env: Environment, fetcher: typeo
   }).catch(()=>{ throw new RelayError("relay-network"); });
 }
 
+async function relayCatalog(env: Environment, fetcher: typeof fetch) {
+  const request = JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/list"});
+  const response = await signedRelay(request, env, fetcher);
+  if (!response.ok) return { relayReady: false, stage: "relay-response", status: response.status };
+  const rpc = await response.json() as { result?: { tools?: { name: string }[] } };
+  const names = rpc.result?.tools?.map(tool => tool.name);
+  if (!names || names.length !== TOOLS.length || !TOOLS.every(tool => names.includes(tool.name))) {
+    return { relayReady: false, stage: "tool-catalog-mismatch" };
+  }
+  return { relayReady: true, tools: [statusTool.name, ...names] };
+}
+
 async function readText(request: Request, maxBytes: number): Promise<string> {
   const reader = request.body?.getReader();
   if (!reader) throw new Error("Missing request");
@@ -59,7 +71,7 @@ async function readText(request: Request, maxBytes: number): Promise<string> {
 }
 
 async function readRpc(request: Request): Promise<Rpc> {
-  const input = JSON.parse(await readText(request,32768));
+  const input = JSON.parse(await readText(request, MAX_RPC_BYTES));
   if (!input || typeof input !== "object" || input.jsonrpc !== "2.0" || typeof input.method !== "string") throw new Error("Invalid request");
   return input;
 }
@@ -71,10 +83,8 @@ export async function serve(request: Request, env: Environment, fetcher: typeof 
   if (url.pathname === "/health" && request.method === "GET") {
     if (!env.DB || !env.MAILBOX_ENCRYPTION_KEY) return json({relayReady:false,stage:"storage-configuration"},503);
     try {
-      const ping = await signedRelay(JSON.stringify({jsonrpc:"2.0",id:1,method:"ping"}),env,fetcher);
-      if (!ping.ok) return json({relayReady:false,stage:"relay-response",status:ping.status},503);
-      const data = await ping.json() as {result?:unknown};
-      return json({relayReady:!!data.result},data.result ? 200 : 503);
+      const catalog = await relayCatalog(env, fetcher);
+      return json(catalog, catalog.relayReady ? 200 : 503);
     } catch (error) {
       const stage = error instanceof RelayError ? error.stage : "relay-response";
       return json({relayReady:false,stage},503);
@@ -144,10 +154,8 @@ export async function serve(request: Request, env: Environment, fetcher: typeof 
     if (!env.DB || !env.MAILBOX_ENCRYPTION_KEY) return reply(failure("Mailbox setup is temporarily unavailable."));
     if (params?.name === "connection_status") {
       const configured = await hasCredentials(env.DB,userId);
-      // A signed ping also checks the deployed relay and verification key without contacting Yahoo.
-      const ping = await signedRelay(JSON.stringify({jsonrpc:"2.0",id:1,method:"ping"}),env,fetcher);
-      const pong = ping.ok ? await ping.json() as {result?:unknown} : null;
-      return reply({content:[{type:"text",text:JSON.stringify({mailboxConnected:configured, relayReady:!!pong?.result, setupUrl:SITE_URL+"/"})}]});
+      const catalog = await relayCatalog(env, fetcher);
+      return reply({content:[{type:"text",text:JSON.stringify({mailboxConnected:configured, ...catalog, setupUrl:SITE_URL+"/"})}]});
     }
     if (!TOOLS.some(tool=>tool.name === params?.name)) return error(-32602,"Unknown tool");
     const mailbox = await loadCredentials(env.DB,env.MAILBOX_ENCRYPTION_KEY,userId);
@@ -160,7 +168,7 @@ export async function serve(request: Request, env: Environment, fetcher: typeof 
     if (value.id !== id || !value.result) return reply(failure("The relay returned an invalid response."));
     return reply(value.result);
   } catch {
-    return reply(failure("Could not reach the mail relay. Check deployment settings. If a move was interrupted, search the inbox before retrying."));
+    return reply(failure("Could not reach the mail relay. Check deployment settings. If a change was interrupted, check the affected folder before retrying."));
   }
 }
 export default { fetch(request: Request, env: Environment) { return serve(request, env); } };

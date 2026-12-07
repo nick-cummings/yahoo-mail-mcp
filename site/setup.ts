@@ -74,7 +74,7 @@ export function setupPage(connected:boolean, message = "", status=200) {
   const visibleWhen = (visible:boolean) => visible ? "" : " hidden";
   // Initial HTML also supports same-origin form submission when JavaScript is unavailable.
   const markup = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Yahoo Mail Assistant</title><style>${style}</style><main>
-    <h1>Yahoo Mail Assistant</h1><p>Review frequent senders and move selected emails to a review folder or Spam.</p>
+    <h1>Yahoo Mail Assistant</h1><p>Search and read your Yahoo mail, organize messages and folders, and save drafts from ChatGPT.</p>
     <p id="status" role="status" aria-live="polite" class="${status >= 400 ? "error" : "ok"}">${escaped}</p>
     <p id="open-direct"${visibleWhen(status === 401 || status === 403)}><a href="${SITE_URL}/" target="_blank" rel="noopener noreferrer">Open setup in a new tab</a></p>
     <section id="connected"${visibleWhen(connected)}><h2>Mailbox connected</h2><p>Open ChatGPT and select <strong>Yahoo Mail Assistant</strong>. Try this prompt.</p><blockquote>Group my latest 100 Yahoo emails by sender. Show two example subjects per sender and ask which groups to move.</blockquote><a href="https://chatgpt.com/">Open ChatGPT</a></section>

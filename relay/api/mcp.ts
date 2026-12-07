@@ -1,3 +1,4 @@
+import { MAX_ENVELOPE_BYTES, SERVER_INFO as serverInfo } from "../../shared/protocol.ts";
 import { verify } from "node:crypto";
 import { TOOLS } from "../../shared/tools.ts";
 import { checkConnection, MailError, runMail } from "../src/mail.ts";
@@ -6,9 +7,9 @@ import { SITE_PUBLIC_KEY } from "../src/site-key.ts";
 const modernVersion = "2026-07-28";
 const legacyVersions = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const supportedVersions = [modernVersion, ...legacyVersions];
-const serverInfo = { name: "yahoo-mail-assistant", title: "Yahoo Mail Assistant", version: "1.0.0" };
+
 const capabilities = { tools: {} };
-const maxRequestBytes = 32 * 1024;
+
 const privateHeaders = { "cache-control": "no-store" };
 
 type ObjectValue = Record<string, unknown>;
@@ -48,7 +49,7 @@ async function readBody(request: Request): Promise<Buffer | null> {
       const { done, value } = await reader.read();
       if (done) return Buffer.concat(chunks);
       size += value.byteLength;
-      if (size > maxRequestBytes) {
+      if (size > MAX_ENVELOPE_BYTES) {
         await reader.cancel();
         return null;
       }
@@ -75,7 +76,7 @@ export async function handleRequest(
   if (request.headers.has("origin") && request.headers.get("origin") !== origin) {
     return httpError(403, "Forbidden");
   }
-  if (Number(request.headers.get("content-length")) > maxRequestBytes) {
+  if (Number(request.headers.get("content-length")) > MAX_ENVELOPE_BYTES) {
     return httpError(413, "Request is too large");
   }
   let body: Buffer | null;
