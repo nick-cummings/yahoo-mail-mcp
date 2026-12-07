@@ -3,5 +3,5 @@
   "framework": null,
   "buildCommand": "npm run vercel-build",
   "outputDirectory": "public",
-  "functions": { "api/mcp.mjs": { "maxDuration": 60, "includeFiles": "dist/relay/mcp.mjs" } }
+  "functions": { "api/mcp.mjs": { "maxDuration": 60, "includeFiles": "dist/relay/**" } }
 }
