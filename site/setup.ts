@@ -73,11 +73,11 @@ export function setupPage(connected:boolean, message = "", status=200) {
   const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(18))));
   const visibleWhen = (visible:boolean) => visible ? "" : " hidden";
   // Initial HTML also supports same-origin form submission when JavaScript is unavailable.
-  const markup = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Yahoo Mail Cleanup</title><style>${style}</style><main>
-    <h1>Yahoo Mail Cleanup</h1><p>Review frequent senders and move selected emails to a review folder or Spam.</p>
+  const markup = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Yahoo Mail Assistant</title><style>${style}</style><main>
+    <h1>Yahoo Mail Assistant</h1><p>Review frequent senders and move selected emails to a review folder or Spam.</p>
     <p id="status" role="status" aria-live="polite" class="${status >= 400 ? "error" : "ok"}">${escaped}</p>
     <p id="open-direct"${visibleWhen(status === 401 || status === 403)}><a href="${SITE_URL}/" target="_blank" rel="noopener noreferrer">Open setup in a new tab</a></p>
-    <section id="connected"${visibleWhen(connected)}><h2>Mailbox connected</h2><p>Open ChatGPT and select <strong>Yahoo Mail Cleanup</strong>. Try this prompt.</p><blockquote>Group my latest 100 Yahoo emails by sender. Show two example subjects per sender and ask which groups to move.</blockquote><a href="https://chatgpt.com/">Open ChatGPT</a></section>
+    <section id="connected"${visibleWhen(connected)}><h2>Mailbox connected</h2><p>Open ChatGPT and select <strong>Yahoo Mail Assistant</strong>. Try this prompt.</p><blockquote>Group my latest 100 Yahoo emails by sender. Show two example subjects per sender and ask which groups to move.</blockquote><a href="https://chatgpt.com/">Open ChatGPT</a></section>
     <section id="setup"${visibleWhen(!connected)}><h2>Connect your Yahoo mailbox</h2><p>Your credentials are encrypted and tied to your signed-in ChatGPT account.</p>${credentialForm("setup")}</section>
     <details id="manage"${visibleWhen(connected)}><summary>Manage connection</summary><h2>Replace mailbox credentials</h2>${credentialForm("replace")}<form method="post" action="/api/mailbox/disconnect"><button class="secondary">Disconnect this mailbox</button></form></details>
     <p><a href="https://github.com/nick-cummings/yahoo-mail-mcp">Source and maintenance guide</a></p></main><script nonce="${nonce}">${submitScript}</script></html>`;

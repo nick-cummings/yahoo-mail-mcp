@@ -1,4 +1,4 @@
-# Yahoo Mail Cleanup
+# Yahoo Mail Assistant
 
 A personal ChatGPT plugin for reviewing a Yahoo inbox and filing selected messages. The server reads message headers, groups senders, and moves up to 100 approved messages at a time to **Cleanup Review** or Yahoo’s **Spam** folder. A Yahoo app password and an eligible personal Vercel account are sufficient. There is no paid mailbox connector or AI API dependency.
 
@@ -12,7 +12,7 @@ The two deployments serve different purposes. ChatGPT Sites provides the private
 
 1. Open the [private mailbox setup page](https://yahoo-mail-cleanup-nick.foamyessay4.chatgpt.site/) and sign in with the same ChatGPT account you use for the plugin.
 2. In [Yahoo Account Security](https://login.yahoo.com/account/security), choose **External connections → Create app password**. Enter that app password and your full Yahoo address on the private setup page and select **Verify and connect**. The page verifies the connection by opening the inbox read-only.
-3. In ChatGPT, select **Yahoo Mail Cleanup** and try “Show me five recent Yahoo inbox subjects.” The plugin’s first mailbox request includes the setup link if you have yet to connect. You can replace the credentials or disconnect on the same private page.
+3. In ChatGPT, select **Yahoo Mail Assistant** and try “Show me five recent Yahoo inbox subjects.” The plugin’s first mailbox request includes the setup link if you have yet to connect. You can replace the credentials or disconnect on the same private page.
 
 ## Tools
 
@@ -30,7 +30,7 @@ Use the `nextBeforeUid` returned by a search or summary to page backward, includ
 
 Use Node 24. Run `npm ci`, `npm run check`, `npm test`, and `npm run build:site`. Tests use a simulated mailbox and exercise the signed request end to end. The API entry point for Vercel is `api/mcp.mjs`. Mail behavior is in `relay/src/mail.ts`; tool schemas are in `shared/tools.ts`. Merging to `main` redeploys the linked Vercel project. GitHub review is especially important for this repo because production code can access mail.
 
-For changes to the Site UI, tool names or schemas, also publish a new version of the existing private ChatGPT Site from this project. In ChatGPT ask to update the **Yahoo Mail Cleanup** Site from the current GitHub revision, run the Site build, and republish it privately. Sites refreshes the plugin tool declaration on publication.
+For changes to the Site UI, tool names or schemas, also publish a new version of the existing private ChatGPT Site from this project. In ChatGPT ask to update the **Yahoo Mail Assistant** Site from the current GitHub revision, run the Site build, and republish it privately. Sites refreshes the plugin tool declaration on publication.
 
 ## Hosting and credentials
 

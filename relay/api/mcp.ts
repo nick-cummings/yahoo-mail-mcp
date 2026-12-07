@@ -6,7 +6,7 @@ import { SITE_PUBLIC_KEY } from "../src/site-key.ts";
 const modernVersion = "2026-07-28";
 const legacyVersions = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const supportedVersions = [modernVersion, ...legacyVersions];
-const serverInfo = { name: "yahoo-mail-cleanup", version: "1.0.0" };
+const serverInfo = { name: "yahoo-mail-assistant", title: "Yahoo Mail Assistant", version: "1.0.0" };
 const capabilities = { tools: {} };
 const maxRequestBytes = 32 * 1024;
 const privateHeaders = { "cache-control": "no-store" };

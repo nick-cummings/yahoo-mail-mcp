@@ -13,7 +13,7 @@ const statusTool = {
 const setupHint = "Open the [private setup page](" + SITE_URL + "/), select Verify and connect, then retry in ChatGPT.";
 type Rpc = { jsonrpc?: string; id?: number | string; method?: string; params?: Record<string, unknown> };
 const noStore = { "cache-control": "no-store" };
-const info = { name: "yahoo-mail-cleanup", version: "1.0.0" };
+const info = { name: "yahoo-mail-assistant", title: "Yahoo Mail Assistant", version: "1.0.0" };
 const versions = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: noStore });
 const failure = (text: string) => ({ isError: true, content: [{ type: "text", text }] });

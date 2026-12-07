@@ -64,7 +64,7 @@ test("current discovery, protocol stamp, and matching metadata headers", async (
   assert.equal(result.resultType, "complete");
   assert.ok(result.supportedVersions.includes(version));
   assert.deepEqual(result.capabilities.tools, {});
-  assert.equal(result._meta["io.modelcontextprotocol/serverInfo"].name, "yahoo-mail-cleanup");
+  assert.equal(result._meta["io.modelcontextprotocol/serverInfo"].name, "yahoo-mail-assistant");
   const mismatch = await handleRequest(signed(body, { headers: { ...headers, "mcp-method": "tools/call" } }),
     publicPem, unexpectedMail);
   assert.equal(mismatch.status, 400);
