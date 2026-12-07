@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { createCanvas } from "@napi-rs/canvas";
 import { getDocument, VerbosityLevel } from "pdfjs-dist/legacy/build/pdf.mjs";
 
-const { bytes, page, offset, maxCharacters, maxPageCharacters, maxPages, renderPage } = workerData;
+const { bytes, page, pageLimit = 1, offset, maxCharacters, maxPageCharacters, maxPages, renderPage } = workerData;
 const pdfPackage = import.meta.resolve("pdfjs-dist/package.json");
 class ExtractionLimit extends Error {}
 
@@ -77,7 +77,46 @@ async function renderPreview(pdfPage) {
   throw new ExtractionLimit("The rendered PDF page exceeds the 1 MiB image limit.");
 }
 
-async function readPage() {
+async function readPage(pdfPage, offset, budget) {
+  const reader = pdfPage.streamTextContent().getReader();
+  const parts = [];
+  let characters = 0, items = 0, previous;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    for (const item of value.items) {
+      if (typeof item.str !== "string") continue;
+      // PDF producers can position a new table cell without an explicit whitespace
+      // glyph. Preserve that gap and the line endings reported by PDF.js.
+      let separator = "";
+      if (previous && !previous.hasEOL && previous.str && item.str &&
+          !/\s$/u.test(previous.str) && !/^\s/u.test(item.str)) {
+        const gap = item.transform[4] - (previous.transform[4] + previous.width);
+        if (gap > Math.max(1, item.height * 0.12)) separator = " ";
+      }
+      const cleaned = item.str.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/gu, "");
+      const text = separator + cleaned + (item.hasEOL ? "\n" : "");
+      characters += Array.from(text).length;
+      if (characters > maxPageCharacters || ++items > 50000) {
+        throw new ExtractionLimit("This PDF page exceeds the text extraction limit.");
+      }
+      parts.push(text);
+      previous = item;
+    }
+  }
+  const content = Array.from(parts.join("").trim());
+  if (offset > content.length) throw new ExtractionLimit("Requested offset is outside the PDF page text.");
+  const end = Math.min(content.length, offset + budget);
+  const nextOffset = end < content.length ? end : null;
+  const output = {
+    text: content.slice(offset, end).join(""), status: content.length ? "text" : "no_text",
+  };
+  if (renderPage) output.pageImage = await renderPreview(pdfPage);
+  else if (!content.length) output.renderHint = "Set renderPage to true on this page to read a scanned image.";
+  return { output, nextOffset, returnedCharacters: end - offset };
+}
+
+async function readDocument() {
   // Only buffer data enters the parser. Character maps and standard fonts come
   // from the same pinned local package. No document links or actions are opened.
   const task = getDocument({
@@ -95,51 +134,32 @@ async function readPage() {
     const document = await task.promise;
     if (document.numPages > maxPages) throw new ExtractionLimit("This PDF exceeds the 250-page limit.");
     if (page > document.numPages) throw new ExtractionLimit("Requested page is outside the PDF.");
-    const pdfPage = await document.getPage(page);
-    const reader = pdfPage.streamTextContent().getReader();
-    const parts = [];
-    let characters = 0, items = 0, previous;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      for (const item of value.items) {
-        if (typeof item.str !== "string") continue;
-        // PDF producers can position a new table cell without an explicit whitespace
-        // glyph. Preserve that gap and the line endings reported by PDF.js.
-        let separator = "";
-        if (previous && !previous.hasEOL && previous.str && item.str &&
-            !/\s$/u.test(previous.str) && !/^\s/u.test(item.str)) {
-          const gap = item.transform[4] - (previous.transform[4] + previous.width);
-          if (gap > Math.max(1, item.height * 0.12)) separator = " ";
-        }
-        const cleaned = item.str.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/gu, "");
-        const text = separator + cleaned + (item.hasEOL ? "\n" : "");
-        characters += Array.from(text).length;
-        if (characters > maxPageCharacters || ++items > 50000) {
-          throw new ExtractionLimit("This PDF page exceeds the text extraction limit.");
-        }
-        parts.push(text);
-        previous = item;
+    const pages = [];
+    let budget = maxCharacters, nextPage = null, nextOffset = null;
+    const lastPage = Math.min(document.numPages, page + pageLimit - 1);
+    for (let number = page; number <= lastPage; number++) {
+      const pdfPage = await document.getPage(number);
+      const result = await readPage(pdfPage, number === page ? offset : 0, budget);
+      pdfPage.cleanup();
+      pages.push({ page: number, ...result.output });
+      budget -= result.returnedCharacters;
+      nextOffset = result.nextOffset;
+      if (nextOffset !== null) {
+        nextPage = pageLimit === 1 ? null : number;
+        break;
       }
+      nextPage = number < document.numPages ? number + 1 : null;
+      if (!budget) break;
     }
-    const content = Array.from(parts.join("").trim());
-    if (offset > content.length) throw new ExtractionLimit("Requested offset is outside the PDF page text.");
-    const end = Math.min(content.length, offset + maxCharacters);
-    const nextOffset = end < content.length ? end : null;
-    return {
-      ...(renderPage ? { pageImage: await renderPreview(pdfPage) } :
-        !content.length ? { renderHint: "Set renderPage to true on this page to read a scanned image." } : {}),
-      text: content.slice(offset, end).join(""), pageCount: document.numPages,
-      status: content.length ? "text" : "no_text", nextOffset,
-      nextPage: nextOffset === null && page < document.numPages ? page + 1 : null,
-    };
+    const content = pageLimit === 1 ? pages[0] : { pages };
+    return { ...content, pageCount: document.numPages, nextPage, nextOffset };
   } finally {
     await task.destroy();
   }
 }
 
 try {
-  const result = await readPage();
+  const result = await readDocument();
   parentPort.postMessage({ result });
 } catch (error) {
   // PDF parser exceptions can contain text taken directly from the private file.

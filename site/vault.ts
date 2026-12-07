@@ -5,6 +5,7 @@ interface VaultStatement {
 }
 
 export interface VaultDB {
+  batch?(statements: VaultStatement[]): Promise<unknown>;
   prepare(sql: string): VaultStatement;
 }
 
@@ -37,15 +38,15 @@ function checkOwner(userId: string) {
   }
 }
 
-function bytes(value: string) {
+export function bytes(value: string) {
   return Uint8Array.from(atob(value), character => character.charCodeAt(0));
 }
 
-function base64(value: Uint8Array) {
+export function base64(value: Uint8Array) {
   return btoa(String.fromCharCode(...value));
 }
 
-async function vaultKey(key: string) {
+export async function vaultKey(key: string) {
   if (typeof key !== "string" || !/^[A-Za-z0-9+/]{43}=$/.test(key)) {
     throw new Error("Mailbox encryption is unavailable.");
   }
@@ -71,7 +72,7 @@ export async function saveCredentials(db: VaultDB, key: string, userId: string, 
   ).bind(userId, base64(iv), base64(new Uint8Array(ciphertext))).run();
 }
 
-export async function loadCredentials(db: VaultDB, key: string, userId: string): Promise<Credentials | null> {
+export async function loadCredentialRecord(db: VaultDB, key: string, userId: string): Promise<{mailbox:Credentials, iv:string} | null> {
   checkOwner(userId);
   const row = await db.prepare("SELECT iv, ciphertext FROM yahoo_credentials WHERE owner_id = ?")
     .bind(userId).first<{ iv: string; ciphertext: string }>();
@@ -82,10 +83,14 @@ export async function loadCredentials(db: VaultDB, key: string, userId: string):
       await vaultKey(key), bytes(row.ciphertext),
     );
     const credentials = JSON.parse(new TextDecoder().decode(plaintext));
-    return normalizeCredentials(credentials.YAHOO_EMAIL, credentials.YAHOO_APP_PASSWORD);
+    return {mailbox:normalizeCredentials(credentials.YAHOO_EMAIL, credentials.YAHOO_APP_PASSWORD), iv:row.iv};
   } catch {
     throw new Error("Stored mailbox credentials could not be opened.");
   }
+}
+
+export async function loadCredentials(db: VaultDB, key: string, userId: string): Promise<Credentials | null> {
+  return (await loadCredentialRecord(db,key,userId))?.mailbox ?? null;
 }
 
 export async function hasCredentials(db: VaultDB, userId: string): Promise<boolean> {
@@ -98,4 +103,16 @@ export async function hasCredentials(db: VaultDB, userId: string): Promise<boole
 export async function clearCredentials(db: VaultDB, userId: string): Promise<void> {
   checkOwner(userId);
   await db.prepare("DELETE FROM yahoo_credentials WHERE owner_id = ?").bind(userId).run();
+}
+
+
+export async function disconnectMailbox(db:VaultDB,userId:string) {
+  checkOwner(userId);
+  const forget = db.prepare("DELETE FROM yahoo_credentials WHERE owner_id=?").bind(userId);
+  const purge = db.prepare("DELETE FROM search_checkpoint WHERE owner_id=?").bind(userId);
+  if (db.batch) await db.batch([forget,purge]);
+  else {
+    await forget.run();
+    await purge.run();
+  }
 }

@@ -1,3 +1,4 @@
+import { unconfirmedWriteDiagnostic } from "./diagnose.ts";
 import { randomUUID } from "node:crypto";
 import { domainToASCII } from "node:url";
 import type { MessageAddressObject, MessageStructureObject } from "imapflow";
@@ -5,7 +6,7 @@ import { attachmentInfo, isAttachment } from "./attachments.ts";
 import { compile } from "html-to-text";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import {
-  checkKeys, folderName, integer, MailError, safeText, selectedUids, toIso, uidValidity, MAX_UID, type MailClient,
+  checkKeys, folderName, integer, MailError, MailboxChangedError, safeText, selectedUids, toIso, uidValidity, MAX_UID, type MailClient,
 } from "./common.ts";
 
 type Environment = { YAHOO_EMAIL: string; YAHOO_APP_PASSWORD: string };
@@ -128,7 +129,7 @@ function prepareRead(name: string, args: Record<string, unknown>) {
   const offset = args.offset === undefined || args.offset === 0 ? 0 : integer(args.offset, "offset", SOURCE_BYTES);
   return async (client: MailClient) => {
     const box = await client.mailboxOpen(path, { readOnly: true });
-    if (String(box.uidValidity) !== validity) throw new MailError("The folder's UID validity changed. Search it again before reading.");
+    if (String(box.uidValidity) !== validity) throw new MailboxChangedError("The folder's UID validity changed. Search it again before reading.");
     const rows = await client.fetchAll(uids, { uid: true, envelope: true, flags: true, internalDate: true, bodyStructure: true }, { uid: true });
     const byUid = new Map(rows.map(row => [row.uid, row]));
     const missingUids: number[] = [];
@@ -195,8 +196,12 @@ function prepareDraft(args: Record<string, unknown>) {
     }).compile();
     message.keepBcc = true;
     const source = await message.build();
-    const result = await client.append(folder, source, ["\\Draft"]).catch(() => false as const);
-    if (!result) throw new MailError("Draft save unconfirmed. Check your Drafts for Message-ID " + messageId + " before retrying.");
+    let cause: unknown;
+    const result = await client.append(folder, source, ["\\Draft"]).catch(error => {
+      cause = error;
+      return false as const;
+    });
+    if (!result) throw new MailError("Draft save unconfirmed. Check your Drafts for Message-ID " + messageId + " before retrying.", unconfirmedWriteDiagnostic(cause));
     return { folder, saved: true, messageId, uid: result.uid ?? null, uidValidity: result.uidValidity?.toString() ?? null };
   };
 }

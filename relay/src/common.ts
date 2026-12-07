@@ -1,7 +1,16 @@
 import type { ImapFlow, SearchObject } from "imapflow";
+import type { MailDiagnostic } from "../../shared/diagnostics.ts";
 
 export type MailClient = ImapFlow;
-export class MailError extends Error {}
+export class MailError extends Error {
+  diagnostic?: MailDiagnostic;
+
+  constructor(message: string, diagnostic?: MailDiagnostic) {
+    super(message);
+    this.diagnostic = diagnostic;
+  }
+}
+export class MailboxChangedError extends MailError {}
 export const MAX_UID = 4_294_967_295;
 
 export function checkKeys(args: Record<string, unknown>, keys: readonly string[]) {

@@ -94,6 +94,25 @@ test("search ANDs filters and searches received text, recipient OR group, read s
   });
 });
 
+test("single-folder search and summary continuations detect reused UIDs before reading a rebuilt folder", async () => {
+  for (const name of ["search_mail", "summarize_senders"]) {
+    const { state, queries, invoke } = fixture();
+    assert.ok("uidValidity" in queryTools.find(tool => tool.name === name)!.inputSchema.properties);
+    const first = await invoke(name, { limit: 1 });
+    assert("nextBeforeUid" in first && first.nextBeforeUid);
+    const next = { beforeUid: first.nextBeforeUid, uidValidity: first.uidValidity };
+    const second = await invoke(name, next);
+    assert("uidValidity" in second && second.uidValidity === first.uidValidity);
+    state.uidValidity++;
+    const searchCount = queries.length;
+    await assert.rejects(invoke(name, next), /UID validity changed.*first page/);
+    assert.equal(queries.length, searchCount);
+    assert.throws(() => prepareQuery(name, {...next,uidValidity:"0"}), /Invalid uidValidity/);
+    const legacy = await invoke(name, { beforeUid: next.beforeUid });
+    assert("uidValidity" in legacy && legacy.uidValidity === state.uidValidity.toString());
+  }
+});
+
 test("sender summary supports the same optional folder and page filters", async () => {
   const { invoke, queries } = fixture();
   const result = await invoke("summarize_senders", { folder: "Receipts", recipient: "nick", seen: true, unread: false, limit: 2 });

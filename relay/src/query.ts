@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { FetchMessageObject, SearchObject } from "imapflow";
-import { checkKeys, folderName, integer, MailError, MAX_UID, safeText, searchUids, toIso, type MailClient } from "./common.ts";
+import { checkKeys, folderName, integer, MailError, MailboxChangedError, MAX_UID, safeText, searchUids, toIso, uidValidity, type MailClient } from "./common.ts";
 
 import { selectable } from "./organize.ts";
 
@@ -14,7 +14,7 @@ const filterKeys = [...textFields, "seen", "unread", "flagged", "since", "before
 type Mailbox = Awaited<ReturnType<MailClient["mailboxOpen"]>>;
 type SortBy = "date" | "sender" | "subject" | "size";
 type Direction = "asc" | "desc";
-type PageRequest = { folder: string; filter: SearchObject; limit: number; beforeUid?: number };
+type PageRequest = { folder: string; filter: SearchObject; limit: number; beforeUid?: number; expectedValidity?: string };
 
 function textFilter(value: unknown, name: string) {
   if (typeof value !== "string" || !value.trim() || value.length > 200 || /[\x00-\x1f\x7f-\x9f]/.test(value)) {
@@ -84,10 +84,10 @@ function senderSummary(messages: ReturnType<typeof header>[]) {
   return [...senders.values()].sort((a, b) => b.count - a.count || a.from.localeCompare(b.from));
 }
 
-async function readWindow(client: MailClient, request: PageRequest, expectedValidity?: string) {
+async function readWindow(client: MailClient, request: PageRequest) {
   const mailbox = await client.mailboxOpen(request.folder, { readOnly: true });
-  if (expectedValidity !== undefined && String(mailbox.uidValidity) !== expectedValidity) {
-    throw new MailError("The folder UID validity changed. Restart the cross-folder search.");
+  if (request.expectedValidity !== undefined && String(mailbox.uidValidity) !== request.expectedValidity) {
+    throw new MailboxChangedError("The folder UID validity changed. Restart from the first page with the same filters.");
   }
   const high = Math.min(MAX_UID, mailbox.uidNext - 1, (request.beforeUid ?? MAX_UID + 1) - 1);
   // Sequence 1 is the oldest message Yahoo makes visible via IMAP.
@@ -172,7 +172,7 @@ function prepareFolderSearch(args: Record<string, unknown>) {
     const paths = folders ?? available;
     const scope = createHash("sha256").update(JSON.stringify(paths)).digest("base64url");
     if (cursor && (cursor.scope !== scope || cursor.index >= paths.length)) {
-      throw new MailError("The folder list changed or this cursor is invalid. Restart the cross-folder search.");
+      throw new MailboxChangedError("The folder list changed or this cursor is invalid. Restart the cross-folder search.");
     }
     let index = cursor?.index ?? 0;
     let beforeUid = cursor?.beforeUid ?? null;
@@ -183,7 +183,8 @@ function prepareFolderSearch(args: Record<string, unknown>) {
     // large folder. Always advance the cursor, even when no messages match a range.
     while (index < paths.length && searchedWindows.length < WINDOWS_PER_PAGE && messages.length < limit) {
       const folder = paths[index];
-      const page = await readWindow(client, { folder, filter, limit: limit - messages.length, beforeUid: beforeUid ?? undefined }, validity ?? undefined);
+      const page = await readWindow(client, { folder, filter, limit: limit - messages.length,
+        beforeUid: beforeUid ?? undefined, expectedValidity: validity ?? undefined });
       for (const row of page.messages) messages.push({ folder, uidValidity: page.uidValidity, ...row });
       searchedWindows.push({ folder, uidValidity: page.uidValidity, scannedUidRange: page.scannedUidRange,
         messagesReturned: page.messages.length, folderComplete: page.nextBeforeUid === null });
@@ -274,7 +275,7 @@ function compare(a: OrderKey, b: OrderKey, direction: Direction) {
 async function sortPage(client: MailClient, request: SortRequest) {
   const mailbox = await client.mailboxOpen(request.folder, { readOnly: true });
   const validity = String(mailbox.uidValidity);
-  if (request.cursor && request.cursor.validity !== validity) throw new MailError("The folder UID validity changed. Restart the sort.");
+  if (request.cursor && request.cursor.validity !== validity) throw new MailboxChangedError("The folder UID validity changed. Restart the sort.");
   const high = request.cursor?.high ?? Math.min(MAX_UID, mailbox.uidNext - 1);
   const matches = await sortMatches(client, mailbox, request.filter, high);
   const keys: OrderKey[] = [];
@@ -306,14 +307,15 @@ async function sortPage(client: MailClient, request: SortRequest) {
 export function prepareQuery(name: string, args: Record<string, unknown>) {
   if (name === "search_mail_folders") return prepareFolderSearch(args);
   if (name !== "sort_mail" && name !== "search_mail" && name !== "summarize_senders") throw new MailError("Unknown mail tool.");
-  checkKeys(args, ["folder", ...filterKeys, ...(name === "sort_mail" ? ["sortBy", "direction", "cursor"] : ["beforeUid"])]);
+  checkKeys(args, ["folder", ...filterKeys, ...(name === "sort_mail" ? ["sortBy", "direction", "cursor"] : ["beforeUid", "uidValidity"])]);
   const folder = folderName(args.folder, "INBOX");
   const filter = parseFilters(args);
   const maximum = name === "summarize_senders" ? 200 : 100;
   const limit = args.limit === undefined ? maximum / 2 : integer(args.limit, "limit", maximum);
   if (name !== "sort_mail") {
     const beforeUid = args.beforeUid === undefined ? undefined : integer(args.beforeUid, "beforeUid", MAX_UID);
-    return (client: MailClient) => readPage(client, { folder, filter, limit, beforeUid }, name === "summarize_senders");
+    const expectedValidity = args.uidValidity === undefined ? undefined : uidValidity(args.uidValidity);
+    return (client: MailClient) => readPage(client, { folder, filter, limit, beforeUid, expectedValidity }, name === "summarize_senders");
   }
   const sortBy = args.sortBy === undefined ? "date" : args.sortBy;
   const direction = args.direction === undefined ? "desc" : args.direction;

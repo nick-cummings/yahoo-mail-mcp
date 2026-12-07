@@ -2,6 +2,8 @@ import { MAX_ENVELOPE_BYTES, SERVER_INFO as serverInfo } from "../../shared/prot
 import { verify } from "node:crypto";
 import { TOOLS } from "../../shared/tools.ts";
 import { checkConnection, MailError, runMail } from "../src/mail.ts";
+import { DIAGNOSTIC_META } from "../../shared/diagnostics.ts";
+import { mailFailure, receiptDiagnostic } from "../src/diagnose.ts";
 import { SITE_PUBLIC_KEY } from "../src/site-key.ts";
 
 const modernVersion = "2026-07-28";
@@ -19,6 +21,27 @@ type RpcId = string | number | null;
 
 function object(value: unknown): value is ObjectValue {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function pdfContent(value: ObjectValue) {
+  const images: ObjectValue[] = [];
+  function extractImage(page: ObjectValue) {
+    const { pageImage, ...metadata } = page;
+    if (pageImage === undefined) return metadata;
+    if (!object(pageImage) || pageImage.mimeType !== "image/jpeg" || typeof pageImage.data !== "string") {
+      throw mailFailure(new MailError("The PDF reader returned an invalid page image."), "processing", true);
+    }
+    images.push({ type: "image", mimeType: "image/jpeg", data: pageImage.data });
+    return metadata;
+  }
+  const metadata = extractImage(value);
+  if (Array.isArray(metadata.pages)) {
+    metadata.pages = metadata.pages.map(page => {
+      if (!object(page)) throw mailFailure(new MailError("The PDF reader returned invalid page metadata."), "processing", true);
+      return extractImage(page);
+    });
+  }
+  return [{ type: "text", text: JSON.stringify(metadata) }, ...images];
 }
 
 function mailboxCredentials(value: unknown): MailEnvironment | null {
@@ -128,6 +151,13 @@ export async function handleRequest(
   }
   if (!object(params)) return errorResponse(id, -32602, "Invalid parameters", 400);
 
+  // Vercel ends the invocation at 60s. Reject delayed deliveries that could
+  // outlive the Site reservation, allowing a small margin for clock skew.
+  if (envelope?.leaseUntil !== undefined && (method === "tools/call" || method === "yahoo/check-connection") &&
+      (typeof envelope.leaseUntil !== "number" || !Number.isSafeInteger(envelope.leaseUntil) || envelope.leaseUntil < Date.now() + 63_000)) {
+    return errorResponse(id,-32002,"Mailbox reservation expired before execution.",409,{reason:"lease_too_short"});
+  }
+
   const meta = object(params._meta) ? params._meta : {};
   const headerVersion = request.headers.get("mcp-protocol-version");
   const bodyVersion = meta["io.modelcontextprotocol/protocolVersion"];
@@ -145,7 +175,7 @@ export async function handleRequest(
   }
   const result = (fields: ObjectValue) => {
     const response = modern
-      ? { ...fields, resultType: "complete", _meta: { "io.modelcontextprotocol/serverInfo": serverInfo } }
+      ? { ...fields, resultType: "complete", _meta: { ...(object(fields._meta) ? fields._meta : {}), "io.modelcontextprotocol/serverInfo": serverInfo } }
       : fields;
     return Response.json({ jsonrpc: "2.0", id, result: response }, { headers: privateHeaders });
   };
@@ -170,36 +200,35 @@ export async function handleRequest(
       try {
         await verifyMailbox(credentials);
         return result({ connected: true });
-      } catch {
-        return errorResponse(id, -32001, "Yahoo connection failed. Check the Yahoo address and app password.", 200);
+      } catch (error) {
+        const failure = mailFailure(error, "unknown", true);
+        return errorResponse(id, -32001, failure.message, 200, { error: failure.diagnostic });
       }
     }
     case "tools/call": {
       const name = params.name;
       const args = params.arguments === undefined ? {} : params.arguments;
-      if (typeof name !== "string" || !TOOLS.some(tool => tool.name === name) || !object(args)) {
+      const tool = TOOLS.find(tool => tool.name === name);
+      if (typeof name !== "string" || !tool || !object(args)) {
         return errorResponse(id, -32602, "Unknown tool or invalid arguments", 400);
       }
       const credentials = mailboxCredentials(mailbox);
       if (!credentials) {
-        return result({ isError: true, content: [{ type: "text", text: "Connect the Yahoo mailbox in the private Site first." }] });
+        const failure = mailFailure(new MailError("Connect the Yahoo mailbox in the private Site first."), "validation", true);
+        return result({ isError: true, structuredContent: { error: failure.diagnostic }, content: [{ type: "text", text: failure.message }] });
       }
       try {
         const value = await execute(name, args, credentials);
-        if (name === "read_pdf_attachment" && object(value) && value.pageImage !== undefined) {
-          const { pageImage, ...page } = value;
-          if (!object(pageImage) || pageImage.mimeType !== "image/jpeg" || typeof pageImage.data !== "string") {
-            throw new MailError("The PDF reader returned an invalid page image.");
-          }
-          return result({ content: [
-            { type: "text", text: JSON.stringify(page) },
-            { type: "image", mimeType: "image/jpeg", data: pageImage.data },
-          ] });
+        const content = name === "read_pdf_attachment" && object(value) ? pdfContent(value) :
+          [{ type: "text", text: JSON.stringify(value) }];
+        if (!tool.annotations.readOnlyHint && object(value) &&
+            ((Array.isArray(value.unconfirmed) && value.unconfirmed.length > 0) || value.status === "unconfirmed")) {
+          return result({ content, _meta: { [DIAGNOSTIC_META]: receiptDiagnostic(value) } });
         }
-        return result({ content: [{ type: "text", text: JSON.stringify(value) }] });
+        return result({ content });
       } catch (error) {
-        const text = error instanceof MailError ? error.message : "Mailbox operation failed.";
-        return result({ isError: true, content: [{ type: "text", text }] });
+        const failure = mailFailure(error, "unknown", tool.annotations.readOnlyHint);
+        return result({ isError: true, structuredContent: { error: failure.diagnostic }, content: [{ type: "text", text: failure.message }] });
       }
     }
     default:

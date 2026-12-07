@@ -4,7 +4,7 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { setupPage } from "./setup.ts";
 import { serve } from "./worker.ts";
-import type { VaultDB } from "./vault.ts";
+import { testDatabase } from "./test-fixture.ts";
 
 const origin = "https://setup.example";
 const appPassword = "fixture-app-password";
@@ -22,16 +22,8 @@ function submit(path: string, fields: Record<string, string>, requestOrigin = or
 }
 
 function setupFixture() {
-  const actions: string[] = [];
-  const DB: VaultDB = {
-    prepare(sql) {
-      return {
-        bind() { return this; },
-        async first() { return null; },
-        async run() { actions.push(sql); },
-      };
-    },
-  };
+  const {DB,sql} = testDatabase();
+  const saved = () => sql.prepare("SELECT count(*) AS count FROM yahoo_credentials").get()!.count;
   const privateKey = generateKeyPairSync("ed25519").privateKey;
   const env = {
     DB,
@@ -39,8 +31,8 @@ function setupFixture() {
     RELAY_SIGNING_KEY: privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
     MAILBOX_ENCRYPTION_KEY: randomBytes(32).toString("base64"),
   };
-  const verify: typeof fetch = async () => Response.json({ result: { connected: true } });
-  return { env, verify, actions };
+  const verify: typeof fetch = async () => Response.json({ jsonrpc: "2.0", id: 1, result: { connected: true } });
+  return { env, verify, saved };
 }
 
 test("setup permits same-origin form posts and authorizes only its nonced inline script", async () => {
@@ -61,7 +53,7 @@ test("setup permits same-origin form posts and authorizes only its nonced inline
 });
 
 test("in-place connect and disconnect return JSON without a document redirect", async () => {
-  const { env, verify, actions } = setupFixture();
+  const { env, verify, saved } = setupFixture();
   for (const [path, expected] of [["/api/mailbox/connect", true], ["/api/mailbox/disconnect", false]] as const) {
     const response = await serve(submit(path, { email: "test@example.invalid", password: appPassword }), env, verify);
     assert.equal(response.status, 200);
@@ -69,13 +61,13 @@ test("in-place connect and disconnect return JSON without a document redirect", 
     assert.match(response.headers.get("content-type") ?? "", /application\/json/i);
     const body = await response.json() as { connected?: boolean };
     assert.equal(body.connected, expected);
+    assert.equal(saved(), Number(expected));
     assert.ok(!JSON.stringify(body).includes(appPassword));
   }
-  assert.equal(actions.length, 2);
 });
 
 test("rejected setup submissions explain the failure in place and never save a credential", async () => {
-  const { env, actions } = setupFixture();
+  const { env, saved } = setupFixture();
   const noMail: typeof fetch = async () => { throw Error("Unexpected relay request"); };
   const invalid = await serve(submit("/api/mailbox/connect", { email: "bad-address", password: appPassword }), env, noMail);
   const crossOrigin = await serve(submit("/api/mailbox/connect", { email: "test@example.invalid", password: appPassword }, "https://other.example"), env, noMail);
@@ -86,7 +78,7 @@ test("rejected setup submissions explain the failure in place and never save a c
     assert.ok(body.message?.trim(), "render a useful error to the person completing setup");
     assert.ok(!JSON.stringify(body).includes(appPassword));
   }
-  assert.deepEqual(actions, []);
+  assert.equal(saved(), 0);
 });
 
 test("the rendered submit handler stays on the page and offers a new tab for a blocked session", async () => {

@@ -1,6 +1,8 @@
 import {
-  checkKeys, folderName, MailError, searchUids, selectedUids, uidValidity, type MailClient,
+  checkKeys, folderName, MailError, MailboxChangedError, searchUids, selectedUids, uidValidity, type MailClient,
 } from "./common.ts";
+
+import { unconfirmedWriteDiagnostic, writeReceipt } from "./diagnose.ts";
 
 const REVIEW_FOLDER = "Cleanup Review";
 const specialFlags = new Set(["\\all", "\\allmail", "\\archive", "\\drafts", "\\flagged", "\\important", "\\inbox", "\\junk", "\\sent", "\\spam", "\\starred", "\\trash"]);
@@ -45,15 +47,17 @@ function customSelectable(folder: Folder) {
 async function ensureFolder(client: MailClient, path: string, folders: Folder[]) {
   const existing = folders.find(folder => sameFolder(folder.path, path));
   if (existing) return { folder: customSelectable(existing), created: false };
+  let cause: unknown;
   try {
     const result = await client.mailboxCreate(path);
     if (result?.created) return { folder: result.path, created: true };
-  } catch {
+  } catch (error) {
+    cause = error;
     // A simultaneous CREATE or lost acknowledgement may still leave a usable folder.
   }
   const after = (await client.list()).find(folder => sameFolder(folder.path, path));
   if (after) return { folder: customSelectable(after), created: null };
-  throw new MailError("Yahoo could not confirm the requested folder exists.");
+  throw new MailError("Yahoo could not confirm the requested folder exists.", unconfirmedWriteDiagnostic(cause));
 }
 
 async function deleteFolder(client: MailClient, path: string, validity: string, deleteContents: boolean) {
@@ -69,7 +73,7 @@ async function deleteFolder(client: MailClient, path: string, validity: string, 
   }
   const status = await client.status(target.path, { uidValidity: true, messages: true });
   if (!status || status.uidValidity?.toString() !== validity) {
-    throw new MailError("Folder UID validity changed. List folders again before deleting.");
+    throw new MailboxChangedError("Folder UID validity changed. List folders again before deleting.");
   }
   if (!deleteContents && status.messages !== 0) {
     throw new MailError("The folder is nonempty or its size is unknown. Deleting its contents requires deleteContents: true.");
@@ -79,8 +83,8 @@ async function deleteFolder(client: MailClient, path: string, validity: string, 
   try {
     const result = await client.mailboxDelete(target.path);
     return { folder: target.path, status: result?.path === target.path ? "deleted" : "unconfirmed" };
-  } catch {
-    return { folder: target.path, status: "unconfirmed" };
+  } catch (error) {
+    return writeReceipt({ folder: target.path, status: "unconfirmed" }, error);
   }
 }
 
@@ -110,7 +114,7 @@ interface Selection {
 async function locate(client: MailClient, selection: Selection, capability?: string) {
   const mailbox = await client.mailboxOpen(selection.folder, { readOnly: false });
   if (selection.uidValidity !== String(mailbox.uidValidity)) {
-    throw new MailError("Folder UID validity changed. Search again before updating these messages.");
+    throw new MailboxChangedError("Folder UID validity changed. Search again before updating these messages.");
   }
   if (mailbox.readOnly) throw new MailError("Yahoo opened the source folder read-only.");
   if (capability && !client.capabilities.has(capability)) {
@@ -133,6 +137,7 @@ async function moveMail(client: MailClient, name: string, selection: Selection, 
   const target = await moveTarget(client, name, destination);
   if (sameFolder(target, selection.folder)) throw new MailError("Source and destination must be different folders.");
   let destinationUidValidity: string | null = null;
+  let cause: unknown;
   const uidMap: { uid: number; destinationUid: number }[] = [];
   try {
     const receipt = await client.messageMove(found, target, { uid: true });
@@ -143,15 +148,17 @@ async function moveMail(client: MailClient, name: string, selection: Selection, 
         if (destinationUid !== undefined) uidMap.push({ uid, destinationUid });
       }
     }
-  } catch {
+  } catch (error) {
+    cause = error;
     // An interrupted MOVE can commit without its UID mapping reaching the client.
   }
   const moved = uidMap.map(entry => entry.uid);
-  return { ...summary, destination: target, destinationUidValidity, uidMap, moved, unconfirmed: found.filter(uid => !moved.includes(uid)) };
+  return writeReceipt({ ...summary, destination: target, destinationUidValidity, uidMap, moved, unconfirmed: found.filter(uid => !moved.includes(uid)) }, cause);
 }
 
 async function deleteMail(client: MailClient, selection: Selection) {
   const { found, summary } = await locate(client, selection, "UIDPLUS");
+  let cause: unknown;
   let removed: number[] = [];
   if (found.length) {
     try {
@@ -160,15 +167,17 @@ async function deleteMail(client: MailClient, selection: Selection) {
         const remaining = new Set(await searchUids(client, { uid: found.join(",") }));
         removed = found.filter(uid => !remaining.has(uid));
       }
-    } catch {
+    } catch (error) {
+      cause = error;
       // A timeout between STORE and UID EXPUNGE may leave selected messages flagged Deleted.
     }
   }
-  return { ...summary, removed, unconfirmed: found.filter(uid => !removed.includes(uid)) };
+  return writeReceipt({ ...summary, removed, unconfirmed: found.filter(uid => !removed.includes(uid)) }, cause);
 }
 
 async function setFlags(client: MailClient, selection: Selection, requested: Map<string, boolean>) {
   const { found, summary } = await locate(client, selection);
+  let cause: unknown;
   let confirmed: number[] = [];
   if (found.length) {
     try {
@@ -181,11 +190,12 @@ async function setFlags(client: MailClient, selection: Selection, requested: Map
         row.flags && [...requested].every(([flag, enabled]) => hasFlag(row.flags!, flag) === enabled),
       ).map(row => row.uid));
       confirmed = found.filter(uid => verified.has(uid));
-    } catch {
+    } catch (error) {
+      cause = error;
       // A command may have applied to some UIDs. Only report a verified final state.
     }
   }
-  return { ...summary, confirmed, unconfirmed: found.filter(uid => !confirmed.includes(uid)) };
+  return writeReceipt({ ...summary, confirmed, unconfirmed: found.filter(uid => !confirmed.includes(uid)) }, cause);
 }
 
 export function prepareOrganize(name: string, args: Record<string, unknown>) {

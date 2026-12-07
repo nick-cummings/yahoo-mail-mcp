@@ -45,16 +45,22 @@ const response = await relay.fetch(new Request("https://relay.example/api/mcp", 
 assert.equal(response.status, 401, "The built relay must reject unsigned requests");
 
 // A missing worker or PDF.js runtime asset only shows up on actual extraction.
-const sample = pdf(["BT /F1 12 Tf 40 750 Td (Packaged PDF reader) Tj ET"]);
+const sample = pdf([
+  "BT /F1 12 Tf 40 750 Td (Packaged PDF reader) Tj ET",
+  "BT /F1 12 Tf 40 750 Td (Second page) Tj ET",
+]);
 const worker = new Worker(new URL("../build/relay/pdf-worker.mjs", import.meta.url), {
-  workerData: { bytes: sample, page: 1, renderPage: true, offset: 0, maxCharacters: 200, maxPages: 250, maxPageCharacters: 200000 },
+  workerData: { bytes: sample, page: 1, pageLimit: 2, renderPage: true, offset: 0, maxCharacters: 200, maxPages: 250, maxPageCharacters: 200000 },
   env: {}, execArgv: [],
 });
 try {
   const [reply] = await once(worker, "message", { signal: AbortSignal.timeout(15000) });
-  assert.equal(reply.result?.text.trim(), "Packaged PDF reader", "Deployment must extract text from a PDF");
-  assert.equal(reply.result?.pageImage?.mimeType, "image/jpeg", "Deployment must render PDF pages");
-  assert.deepEqual(Buffer.from(reply.result.pageImage.data, "base64").subarray(0, 3), Buffer.from([0xff, 0xd8, 0xff]));
+  assert.deepEqual(reply.result?.pages?.map(page => [page.page, page.text]), [[1, "Packaged PDF reader"], [2, "Second page"]]);
+  for (const page of reply.result.pages) {
+    assert.equal(page.pageImage?.mimeType, "image/jpeg", "Deployment must render PDF pages");
+    assert.deepEqual(Buffer.from(page.pageImage.data, "base64").subarray(0, 3), Buffer.from([0xff, 0xd8, 0xff]));
+  }
+  assert.equal(reply.result.nextPage, null);
 } finally {
   await worker.terminate();
 }

@@ -1,13 +1,16 @@
-import type { ImapFlow, ImapFlowError } from "imapflow";
+import type { ImapFlow } from "imapflow";
 import { MailError, type MailClient } from "./common.ts";
 import { prepareMessage } from "./messages.ts";
 import { prepareOrganize } from "./organize.ts";
-import { preparePdf } from "./pdf.ts";
+import { preparePdf, preparePdfDownload } from "./pdf.ts";
 import { pdfTools } from "../../shared/pdf-tools.ts";
 import { prepareQuery } from "./query.ts";
 import { messageTools } from "../../shared/message-tools.ts";
 import { organizeTools } from "../../shared/organize-tools.ts";
 import { queryTools } from "../../shared/query-tools.ts";
+
+import { TOOLS } from "../../shared/tools.ts";
+import { mailFailure } from "./diagnose.ts";
 
 export { MailError } from "./common.ts";
 
@@ -29,48 +32,16 @@ export async function runWithMailClient(client: MailClient, name: string, args: 
   return prepare(name, args)(client, env);
 }
 
-function sessionError(error: unknown, connected: boolean): MailError {
-  if (error instanceof MailError) return error;
-  const e: Partial<ImapFlowError> = error && typeof error === "object" ? error : {};
-  // IMAP replies can include paths, addresses or the command's arguments. Match
-  // known service failures internally and only emit fixed, credential-free text.
-  const busy = [e.responseText, e.reason, typeof e.response === "string" ? e.response : undefined].some(value =>
-    typeof value === "string" && /too many (?:simultaneous |concurrent )?(?:connections|sessions|requests)|temporarily (?:unavailable|blocked)|try again later|rate[ -]?limit|throttl|server (?:is )?busy/i.test(value.slice(0, 1024)));
-  if (e.code === "ETHROTTLE" || ["UNAVAILABLE", "LIMIT", "INUSE", "TRYLATER"].includes(e.serverResponseCode ?? "") || busy) {
-    return new MailError(connected
-      ? "Yahoo is busy or rate-limited this mailbox operation. Check the affected folder before repeating a change."
-      : "Yahoo is busy or temporarily limiting IMAP connections. Try again shortly.");
-  }
-  if (["CONNECT_TIMEOUT", "GREETING_TIMEOUT", "UPGRADE_TIMEOUT", "ETIMEDOUT", "ETIMEOUT"].includes(e.code ?? "")) {
-    return new MailError(connected
-      ? "The Yahoo mailbox operation timed out. Check the affected folder before repeating a change."
-      : "The connection to Yahoo IMAP timed out before the session was ready. Try again shortly.");
-  }
-  if (!connected) {
-    if (e.authenticationFailed === true || e.serverResponseCode === "AUTHENTICATIONFAILED") {
-      return new MailError("Yahoo rejected the mailbox login. Verify the Yahoo address and app password.");
-    }
-    return new MailError("Could not establish a secure IMAP session with Yahoo. Try again shortly.");
-  }
-  if (["NoConnection", "EConnectionClosed", "StateLogout", "ECONNRESET", "EPIPE", "ECONNABORTED"].includes(e.code ?? "")) {
-    return new MailError("The IMAP connection closed during the mailbox operation. Check the affected folder before repeating a change.");
-  }
-  if (e.responseStatus === "NO" || e.responseStatus === "BAD") {
-    return new MailError("Yahoo rejected the requested mailbox command. Check the selected folder and its current state.");
-  }
-  return new MailError("Yahoo could not complete the mailbox operation. Check the affected folder before repeating a change.");
-}
-
 // Execute at most once. After a successful login, give Yahoo a short window to
 // acknowledge LOGOUT and release the session before force-closing the socket.
-export async function withImapSession<T>(client: ImapFlow, operation: (client: ImapFlow) => Promise<T>): Promise<T> {
+export async function withImapSession<T>(client: ImapFlow, operation: (client: ImapFlow) => Promise<T>, readOnly = false): Promise<T> {
   let connected = false;
   try {
     await client.connect();
     connected = true;
     return await operation(client);
   } catch (error) {
-    throw sessionError(error, connected);
+    throw mailFailure(error, connected ? "operation" : "connect", readOnly);
   } finally {
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -86,7 +57,7 @@ export async function withImapSession<T>(client: ImapFlow, operation: (client: I
   }
 }
 
-async function withConnection<T>(env: MailEnvironment, operation: (client: ImapFlow) => Promise<T>): Promise<T> {
+async function withConnection<T>(env: MailEnvironment, operation: (client: ImapFlow) => Promise<T>, readOnly = false): Promise<T> {
   if (!env.YAHOO_EMAIL || !env.YAHOO_APP_PASSWORD) throw new MailError("Yahoo credentials have not been configured.");
   const { ImapFlow } = await import("imapflow");
   const client = new ImapFlow({
@@ -97,17 +68,38 @@ async function withConnection<T>(env: MailEnvironment, operation: (client: ImapF
   });
   // ImapFlow also emits socket failures outside a pending command. Never log raw protocol data.
   client.on("error", () => {});
-  return withImapSession(client, operation);
+  return withImapSession(client, operation, readOnly);
 }
 
-export async function runMail(name: string, args: Record<string, unknown>, env: MailEnvironment) {
-  const operation = prepare(name, args);
-  return withConnection(env, async client => operation(client, env));
+export async function runMail(name: string, args: Record<string, unknown>, env: MailEnvironment,
+  session: typeof withConnection = withConnection) {
+  const readOnly = TOOLS.find(tool => tool.name === name)?.annotations.readOnlyHint === true;
+  if (name === "read_pdf_attachment") {
+    let download;
+    try {
+      download = preparePdfDownload(name, args);
+    } catch (error) {
+      throw mailFailure(error, "validation", true);
+    }
+    const finish = await session(env, download, true);
+    try {
+      return await finish();
+    } catch (error) {
+      throw mailFailure(error, "processing", true);
+    }
+  }
+  let operation;
+  try {
+    operation = prepare(name, args);
+  } catch (error) {
+    throw mailFailure(error, "validation", readOnly);
+  }
+  return session(env, async client => operation(client, env), readOnly);
 }
 
 export async function checkConnection(env: MailEnvironment) {
   return withConnection(env, async client => {
     await client.mailboxOpen("INBOX", { readOnly: true });
     return { connected: true };
-  });
+  }, true);
 }

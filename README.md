@@ -4,7 +4,7 @@ A personal ChatGPT plugin for searching and reading Yahoo Mail, organizing messa
 
 ## How it fits together
 
-ChatGPT authenticates the owner of a private ChatGPT Site. The Site provides seventeen mailbox tools and a connection-status tool. It signs requests to the relay with Ed25519. A Vercel Node.js function verifies the signature, destination and timestamp before connecting to Yahoo over IMAP/TLS. The private setup page checks your Yahoo login before saving it. The Site encrypts each account’s Yahoo credentials in its D1 database with AES-256-GCM. The database key and private signing key are separate Site secrets. After authenticating the caller, the Site passes the mailbox credential to the relay over TLS for that request. The repository contains the public verification key. Mail data is returned to the chat. The project stores no message bodies, subject lines, or mail-content logs.
+ChatGPT authenticates the owner of a private ChatGPT Site. The Site provides seventeen mailbox tools and two Site tools for connection status and search resumption. It signs requests to the relay with Ed25519. A Vercel Node.js function verifies the signature, destination and timestamp before connecting to Yahoo over IMAP/TLS. The private setup page checks your Yahoo login before saving it. The Site encrypts each account’s Yahoo credentials in its D1 database with AES-256-GCM. The database key and private signing key are separate Site secrets. After authenticating the caller, the Site passes the mailbox credential to the relay over TLS for that request. The repository contains the public verification key. Mail data is returned to the chat. The project stores no message bodies, subject lines, or mail-content logs.
 
 The two deployments serve different purposes. ChatGPT Sites provides the private plugin and user authentication. Vercel provides the outbound TCP connection to Yahoo, which Sites does not support. Keep the Site’s audience set to **Only me**. The private Site audience controls who is authorized to use this single mailbox.
 
@@ -18,7 +18,8 @@ The two deployments serve different purposes. ChatGPT Sites provides the private
 
 | Tool | What it does |
 | --- | --- |
-| `connection_status` | Check whether this account has a saved mailbox connection and whether both deployments have the same set of tools. |
+| `connection_status` | Report saved credentials, relay readiness, last Yahoo outcome, when to retry and the latest resumable search. Safe to check during a cooldown. |
+| `resume_search` | Continue from a saved search checkpoint. Pass its `resumeId` or omit it for the latest checkpoint. |
 | `list_folders` | List exact folder paths, special uses, available counts, unread counts, and UID validity values. |
 | `search_mail` | Find messages by sender, recipient (any of To/Cc/Bcc or an individual field), subject, body, keyword, received-date range, read state, or star. Returns headers, flags, sizes, and UIDs. |
 | `search_mail_folders` | Search several named folders or every selectable folder. Each match carries its source folder, UID validity, and UID. |
@@ -26,7 +27,7 @@ The two deployments serve different purposes. ChatGPT Sites provides the private
 | `summarize_senders` | Count senders and show up to two example subjects per sender in one page of matching results. |
 | `read_mail` | Read a message’s headers and decoded inline text and list its attachments. Page through available text with `nextOffset`. |
 | `bulk_read_mail` | Read previews of up to 10 selected UIDs from one folder in input order. Reports missing UIDs. |
-| `read_pdf_attachment` | Read a selected PDF attachment one page at a time. Extract embedded text or view the page image for scans and complex layouts. |
+| `read_pdf_attachment` | Read 1–5 pages of PDF text or render up to two pages from one attachment download. Extract embedded text or view the page image for scans and complex layouts. |
 | `create_folder` | Create a custom folder. Use the server’s hierarchy delimiter for nested paths. |
 | `move_mail` | Move selected messages from a source folder into an existing destination folder. |
 | `move_to_review` | Move a selection into **Cleanup Review**, creating the folder on first use. |
@@ -47,7 +48,23 @@ A UID identifies a message inside one folder. For reading and changing messages,
 
 For cross-folder searches, give `search_mail_folders` up to 50 exact paths in the order to visit, or omit `folders` to search every selectable folder, including Junk and Trash. The all-folders search visits INBOX first. Results are newest UID first within each folder. Follow `nextCursor` until `complete` is true, including after an empty page. Each call returns up to 100 headers and scans up to four UID windows. Use each match’s folder, UID validity and UID together when reading it.
 
-To read a PDF, take its `part` from `read_mail` or `bulk_read_mail` and pass it with the same `folder`, `uidValidity` and `uid` to `read_pdf_attachment`. The reader starts on page 1. Use `nextOffset` to finish the current page, then `nextPage` to advance. The limits are 5 MiB decoded per document and 250 pages. A page without extractable text returns `no_text`. Pass `renderPage: true` to view an image-only page or inspect the original layout. ChatGPT receives a page image that it can read visually. Password-protected files need an unlocked copy.
+To read a PDF, take its `part` from `read_mail` or `bulk_read_mail` and pass it with the same `folder`, `uidValidity` and `uid` to `read_pdf_attachment`. The reader starts on page 1. Set `pageLimit` to 1–5 for text, or 1–2 with `renderPage`. The relay downloads the PDF once and closes IMAP before extraction or rendering. The character budget is shared across the returned pages. For a continuation, supply the returned `nextPage` (or keep the current page when null) and `nextOffset` (or zero when null). Both null means the document is complete. The limits are 5 MiB decoded per document and 250 pages. A page without extractable text returns `no_text`. Pass `renderPage: true` to view an image-only page or inspect the original layout. ChatGPT receives a page image that it can read visually. Password-protected files need an unlocked copy.
+
+### Connection limits and recovery
+
+Call `connection_status` to check `credentialsSaved`, `relayReady`, and `yahoo.lastSuccessAt` independently. Status contacts the signed relay for its tool catalog without connecting to Yahoo. A previously saved login may have no recorded Yahoo outcome until its first call after the upgrade. The older `mailboxConnected` field remains an alias for saved credentials. During a failure, check `yahoo.lastFailure` for the safe provider signal, stage, and whether the operation started. All timestamps are UTC.
+
+The Site allows one active request per mailbox across chats, with at least two seconds between login starts. Yahoo's explicit throttle and temporary service responses trigger a two-minute pause. Each unsuccessful cooldown probe that receives another such response doubles the pause, up to 30 minutes. The assistant chooses these intervals. At expiry, one read-only call such as `list_folders` or `resume_search` can test recovery. Status checks are passive. A connection with an unknown outcome keeps its reservation for up to 90 seconds from admission.
+
+| What you see | What to do |
+| --- | --- |
+| Session in use or login paced | Let the current call finish, or use the reported retry time. Batch up to ten known messages from the same folder with `bulk_read_mail`. |
+| Yahoo throttled or temporarily unavailable | Wait until the assistant’s cooldown ends, then try one read. A generic temporary response can have several causes. |
+| Folder command limit or folder changed | Check the affected folder, refresh its UID validity, and narrow the command when appropriate. |
+| Saved credentials rejected | Open private setup and verify your Yahoo address and app password. |
+| A change was interrupted or only partly confirmed | Inspect the source, destination or Drafts and verify the affected UIDs. The assistant issues a change once per admitted invocation. |
+
+Search, cross-folder search, sort, and sender summaries save their next cursor with the original filters. A blocked search can also save the requested starting point. Pass the returned `resumeId` to `resume_search` after the pause. Checkpoints last 24 hours, with up to eight retained per owner. Only the owner and currently connected mailbox can use them. Search arguments and cursors are encrypted, and search results are never stored. If a checkpoint is unavailable, the regular pagination fields still work.
 
 ### Changing mail
 

@@ -1,3 +1,7 @@
+import { DIAGNOSTIC_META, readMailDiagnostic } from "../../shared/diagnostics.ts";
+import { mailFailure } from "../src/diagnose.ts";
+import { runWithMailClient } from "../src/mail.ts";
+import type { MailClient } from "../src/common.ts";
 import { MAX_ENVELOPE_BYTES } from "../../shared/protocol.ts";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign } from "node:crypto";
@@ -152,4 +156,92 @@ test("PDF imagery is delivered as an MCP image alongside page metadata", async (
   const {content} = (await response.json()).result;
   assert.deepEqual(JSON.parse(content[0].text), page);
   assert.deepEqual(content[1], {type: "image", ...image});
+});
+
+test("signed verification and tools/call both expose the safe cause of a declined login", async () => {
+  const upstream = Object.assign(new Error(mailbox.YAHOO_APP_PASSWORD), {
+    authenticationFailed: true, serverResponseCode: "UNAVAILABLE", responseText: mailbox.YAHOO_EMAIL,
+    executedCommand: "LOGIN " + mailbox.YAHOO_APP_PASSWORD,
+  });
+  const decline = async () => { throw mailFailure(upstream, "connect", true); };
+  for (const method of ["yahoo/check-connection","tools/call"]) {
+    const request = signed(JSON.stringify({mailbox,rpc:JSON.parse(rpc(method,{name:"search_mail"}))}));
+    const response = await handleRequest(request, publicPem, decline, decline);
+    const text = await response.text();
+    assert.doesNotMatch(text, /local-test|test@example.invalid|password|throttl|connection limit/i);
+    const wire = JSON.parse(text);
+    const diagnostic = method === "yahoo/check-connection" ? wire.error.data.error : wire.result.structuredContent.error;
+    assert.deepEqual(readMailDiagnostic(diagnostic), {code:"provider_unavailable",stage:"connect",operationStarted:false,
+      providerSignal:"UNAVAILABLE",cooldownRecommended:true,recovery:"wait"});
+  }
+});
+
+test("partial write receipts survive modern and legacy framing with distinct rate and command limit evidence", async () => {
+  for (const protocol of ["2025-03-26", "2026-07-28"]) {
+    for (const signal of ["ETHROTTLE", "LIMIT", "NO_SIGNAL"]) {
+      const headers: Record<string,string> = {};
+      const params: Record<string,unknown> = {name:"move_mail",arguments:{uidValidity:"12",uids:[3,4],destination:"Archive"}};
+      if (protocol === "2026-07-28") {
+        Object.assign(headers,{"mcp-protocol-version":protocol,"mcp-method":"tools/call","mcp-name":"move_mail"});
+        params._meta = {"io.modelcontextprotocol/protocolVersion":protocol};
+      }
+      let moves = 0;
+      const client = {
+        capabilities:new Map([["MOVE",true]]),
+        async mailboxOpen() { return {uidValidity:12n}; },
+        async search() { return [3,4]; },
+        async list() { return [{path:"Archive",flags:new Set()}]; },
+        async messageMove() {
+          moves++;
+          if (signal === "NO_SIGNAL") return {uidMap:new Map([[3,8]])};
+          throw Object.assign(new Error(mailbox.YAHOO_APP_PASSWORD),
+            signal === "LIMIT" ? {serverResponseCode:"LIMIT"} : {code:signal});
+        },
+      } as unknown as MailClient;
+      const request = signed(JSON.stringify({rpc:JSON.parse(rpc("tools/call",params)),mailbox}),{headers});
+      const response = await handleRequest(request,publicPem,(name,args,env)=>runWithMailClient(client,name,args,env));
+      const text = await response.text();
+      assert.doesNotMatch(text, /local-test|test@example.invalid/);
+      const {result} = JSON.parse(text);
+      assert.equal(moves,1);
+      assert.equal(result.isError,undefined);
+      assert.deepEqual(JSON.parse(result.content[0].text).unconfirmed,signal === "NO_SIGNAL" ? [4] : [3,4]);
+      const diagnostic = readMailDiagnostic(result._meta[DIAGNOSTIC_META]);
+      assert.deepEqual(diagnostic,{stage:"operation",operationStarted:true,recovery:"verify_before_retry",
+        code:signal === "LIMIT" ? "command_limit" : signal === "ETHROTTLE" ? "rate_limited" : "mutation_unconfirmed",
+        providerSignal:signal === "NO_SIGNAL" ? null : signal,cooldownRecommended:signal === "ETHROTTLE"});
+      if (protocol === "2026-07-28") assert.ok(result._meta["io.modelcontextprotocol/serverInfo"]);
+    }
+  }
+});
+
+test("batch PDF image blocks follow metadata order and never appear twice in the response", async () => {
+  const call = JSON.parse(rpc("tools/call", {name:"read_pdf_attachment",arguments:{}}));
+  const page = (n:number, render=true) => ({
+    page:n,text:"",...(render ? {pageImage:{mimeType:"image/jpeg",data:"image" + n}} : {}),
+  });
+  const pages = [page(3),page(4)];
+  const response = await handleRequest(signed(JSON.stringify({rpc:call,mailbox})),publicPem,async () => ({pages}));
+  const {result} = await response.json();
+  const [metadata,...images] = result.content;
+  assert.deepEqual(JSON.parse(metadata.text), {pages:[page(3,false),page(4,false)]});
+  assert.deepEqual(images,pages.map(p=>({type:"image",...p.pageImage})));
+  const bad = await handleRequest(signed(JSON.stringify({rpc:call,mailbox})),publicPem,async () => ({
+    pages:[{page:2,pageImage:{data:mailbox.YAHOO_APP_PASSWORD}}]
+  }));
+  const text = await bad.text();
+  assert.doesNotMatch(text,/local-test/);
+  assert.equal(JSON.parse(text).result.structuredContent.error.stage,"processing");
+});
+
+test("delayed signed calls cannot start Yahoo operations beyond the mailbox reservation", async () => {
+  let opened = 0;
+  const attempt = async () => { opened++; return {}; };
+  for (const method of ["tools/call","yahoo/check-connection"]) {
+    const body = JSON.stringify({rpc:JSON.parse(rpc(method,{name:"draft_email",arguments:{}})),mailbox,leaseUntil:Date.now()+50_000});
+    const response = await handleRequest(signed(body),publicPem,attempt,attempt);
+    assert.equal(response.status,409);
+    assert.equal((await response.json()).error.data.reason,"lease_too_short");
+  }
+  assert.equal(opened,0);
 });
